@@ -1,0 +1,10 @@
+{
+  "name": "velodrop-mcp-server",
+  "version": "1.0.0",
+  "description": "Model Context Protocol server for VeloDrop live screen, audio, and OS control",
+  "main": "server.js",
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.4"
+  }
+}
