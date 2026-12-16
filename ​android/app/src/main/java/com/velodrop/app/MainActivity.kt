@@ -3,9 +3,12 @@ package com.velodrop.app
 import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
@@ -37,6 +40,42 @@ class MainActivity : AppCompatActivity() {
                 screenCaptureLauncher.launch(projectionManager.createScreenCaptureIntent())
             }
         }
+
+        @JavascriptInterface
+        fun performTap(x: Float, y: Float) {
+            VeloDropAccessibilityService.instance?.tapAt(x, y)
+        }
+
+        @JavascriptInterface
+        fun performSwipe(x1: Float, y1: Float, x2: Float, y2: Float) {
+            VeloDropAccessibilityService.instance?.swipe(x1, y1, x2, y2)
+        }
+
+        @JavascriptInterface
+        fun openApp(command: String): Boolean {
+            val lower = command.lowercase()
+            if (lower.startsWith("search ") || "google" in lower) {
+                val q = command.replace(Regex("^(open|search|google)\\s+", RegexOption.IGNORE_CASE), "")
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q)))
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(intent)
+                return true
+            }
+            val pkg = when {
+                "youtube" in lower -> "com.google.android.youtube"
+                "roblox" in lower -> "com.roblox.client"
+                "chrome" in lower -> "com.android.chrome"
+                "settings" in lower -> {
+                    startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    return true
+                }
+                else -> return false
+            }
+            val intent = packageManager.getLaunchIntentForPackage(pkg) ?: return false
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            return true
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -63,3 +102,4 @@ class MainActivity : AppCompatActivity() {
         setContentView(webView)
     }
 }
+
