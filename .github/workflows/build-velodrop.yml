@@ -20,21 +20,23 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
-      - name: Ensure root Gradle config exists
-        working-directory: android
+      - name: Build Android APK
         run: |
+          ANDROID_DIR=$(find . -maxdepth 2 -type d -name "*android" | head -n 1)
+          echo "Using Android dir: $ANDROID_DIR"
+          cd "$ANDROID_DIR"
+          if [ ! -f gradle.properties ]; then
+            printf 'android.useAndroidX=true\nandroid.enableJetifier=true\n' > gradle.properties
+          fi
           if [ ! -f settings.gradle.kts ]; then
             printf 'pluginManagement {\n  repositories { google(); mavenCentral(); gradlePluginPortal() }\n}\ndependencyResolutionManagement {\n  repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n  repositories { google(); mavenCentral() }\n}\nrootProject.name = "VeloDrop"\ninclude(":app")\n' > settings.gradle.kts
           fi
           if [ ! -f build.gradle.kts ]; then
             printf 'plugins {\n  id("com.android.application") version "8.7.2" apply false\n  id("org.jetbrains.kotlin.android") version "2.0.21" apply false\n}\n' > build.gradle.kts
           fi
-      - name: Build Android APK
-        working-directory: android
-        run: gradle assembleDebug
-      - name: Prepare Android & iOS Release Assets
-        run: |
-          cp android/app/build/outputs/apk/debug/app-debug.apk VeloDrop.apk
+          gradle assembleDebug
+          cd -
+          cp "$ANDROID_DIR/app/build/outputs/apk/debug/app-debug.apk" VeloDrop.apk
           zip -r VeloDrop-iOS-Source.zip ios
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
