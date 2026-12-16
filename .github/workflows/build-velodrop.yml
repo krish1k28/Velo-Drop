@@ -22,7 +22,8 @@ jobs:
           gradle-version: '8.10.2'
       - name: Build Android APK
         run: |
-          ANDROID_DIR=$(find . -maxdepth 2 -type d -name "*android" | head -n 1)
+          MANIFEST=$(find . -maxdepth 6 -name "AndroidManifest.xml" | head -n 1)
+          ANDROID_DIR=$(dirname "$(dirname "$(dirname "$(dirname "$MANIFEST")")")")
           echo "Using Android dir: $ANDROID_DIR"
           mkdir -p "$ANDROID_DIR/app/src/main/assets" "$ANDROID_DIR/app/src/main/res/mipmap-xxxhdpi"
           cp index.html "$ANDROID_DIR/app/src/main/assets/velodrop.html"
