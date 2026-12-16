@@ -1,0 +1,25 @@
+{
+  "name": "velodrop-desktop",
+  "version": "1.0.0",
+  "description": "VeloDrop real-time live screen & voice AI agent for Windows and macOS",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build:win": "electron-builder --win nsis",
+    "build:mac": "electron-builder --mac dmg"
+  },
+  "dependencies": {
+    "@nut-tree-fork/nut-js": "^4.2.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.velodrop.desktop",
+    "productName": "VeloDrop",
+    "win": { "target": "nsis" },
+    "mac": { "target": "dmg", "category": "public.app-category.productivity" }
+  }
+}
