@@ -51,7 +51,15 @@ jobs:
           if 'android.permission.INTERNET' not in s:
               s = s.replace('<application', '    <uses-permission android:name="android.permission.INTERNET" />\n    <application', 1)
           if 'android.speech.RecognitionService' not in s:
-              s = s.replace('<application', '    <queries><intent><action android:name="android.speech.RecognitionService" /></intent></queries>\n    <application', 1)
+              q_xml = (
+                  '    <queries>'
+                  '<intent><action android:name="android.speech.RecognitionService" /></intent>'
+                  '<intent><action android:name="android.speech.action.RECOGNIZE_SPEECH" /></intent>'
+                  '<package android:name="com.google.android.googlequicksearchbox" />'
+                  '<package android:name="com.google.android.tts" />'
+                  '</queries>\n    <application'
+              )
+              s = s.replace('<application', q_xml, 1)
           open(p, 'w').write(s)
           PY
           if [ ! -f "$ANDROID_DIR/app/src/main/res/xml/accessibility_service_config.xml" ]; then
@@ -64,6 +72,7 @@ jobs:
           import android.app.Notification
           import android.app.NotificationChannel
           import android.app.NotificationManager
+          import android.app.PendingIntent
           import android.app.Service
           import android.content.Context
           import android.content.Intent
@@ -84,6 +93,7 @@ jobs:
 
           class VeloDropScreenService : Service() {
               companion object {
+                  const val ACTION_STOP = "com.velodrop.app.STOP_CAST"
                   @Volatile
                   var latestFrameBase64: String = ""
               }
@@ -97,6 +107,17 @@ jobs:
               override fun onBind(intent: Intent?): IBinder? = null
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      latestFrameBase64 = ""
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                          stopForeground(STOP_FOREGROUND_REMOVE)
+                      } else {
+                          @Suppress("DEPRECATION")
+                          stopForeground(true)
+                      }
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
                   val channelId = "velodrop_screen"
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                       val nm = getSystemService(NotificationManager::class.java)
@@ -104,15 +125,23 @@ jobs:
                           NotificationChannel(channelId, "VeloDrop Live Screen", NotificationManager.IMPORTANCE_LOW)
                       )
                   }
-                  val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                  val stopIntent = Intent(this, VeloDropScreenService::class.java).apply { action = ACTION_STOP }
+                  val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  else PendingIntent.FLAG_UPDATE_CURRENT
+                  val stopPending = PendingIntent.getService(this, 43, stopIntent, piFlags)
+
+                  val notifBuilder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                       Notification.Builder(this, channelId)
                   } else {
                       @Suppress("DEPRECATION")
                       Notification.Builder(this)
                   }
+                  val notif = notifBuilder
                       .setContentTitle("VeloDrop Live Screen Active")
-                      .setContentText("Streaming real screen vision")
+                      .setContentText("Tap Stop Cast anytime to end screen sharing")
                       .setSmallIcon(android.R.drawable.ic_menu_camera)
+                      .addAction(Notification.Action.Builder(null, "Stop Cast", stopPending).build())
                       .build()
 
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -174,6 +203,7 @@ jobs:
 
               override fun onDestroy() {
                   super.onDestroy()
+                  latestFrameBase64 = ""
                   try { virtualDisplay?.release() } catch (_: Exception) {}
                   try { imageReader?.close() } catch (_: Exception) {}
                   try { mediaProjection?.stop() } catch (_: Exception) {}
@@ -595,14 +625,23 @@ jobs:
                           setMicUi(false)
                           return@post
                       }
-                      if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-                          setStatus("Speech recognition unavailable on this device.")
-                          setWakeUi(false)
-                          return@post
-                      }
                       try {
                           speechRecognizer?.destroy()
-                          speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                          val recognizer = if (SpeechRecognizer.isRecognitionAvailable(this)) {
+                              SpeechRecognizer.createSpeechRecognizer(this)
+                          } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
+                              SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+                          } else {
+                              val resolved = packageManager.queryIntentServices(Intent("android.speech.RecognitionService"), 0).firstOrNull()
+                              if (resolved != null) {
+                                  SpeechRecognizer.createSpeechRecognizer(this, android.content.ComponentName(resolved.serviceInfo.packageName, resolved.serviceInfo.name))
+                              } else {
+                                  setStatus("Enable 'Speech Recognition & Synthesis from Google' in Play Store or Settings.")
+                                  setWakeUi(false)
+                                  return@post
+                              }
+                          }
+                          speechRecognizer = recognizer.apply {
                               setRecognitionListener(object : RecognitionListener {
                                   override fun onReadyForSpeech(params: Bundle?) {
                                       setMicUi(true)
@@ -826,6 +865,62 @@ jobs:
                           bottomMargin = dp(8)
                       })
                       addView(btnRow)
+
+                      val footerRow = LinearLayout(context).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          gravity = Gravity.CENTER_VERTICAL
+                          layoutParams = LinearLayout.LayoutParams(
+                              LinearLayout.LayoutParams.MATCH_PARENT,
+                              LinearLayout.LayoutParams.WRAP_CONTENT
+                          ).apply { topMargin = dp(8) }
+
+                          val stopCastBtn = Button(context).apply {
+                              text = "Stop Cast"
+                              setTextColor(Color.parseColor("#FDE68A"))
+                              textSize = 11f
+                              isAllCaps = false
+                              background = GradientDrawable().apply {
+                                  cornerRadius = dp(10).toFloat()
+                                  setColor(Color.parseColor("#1E293B"))
+                                  setStroke(dp(1), Color.parseColor("#F59E0B"))
+                              }
+                              layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(6) }
+                              setOnClickListener {
+                                  try {
+                                      startService(Intent(context, VeloDropScreenService::class.java).apply {
+                                          action = VeloDropScreenService.ACTION_STOP
+                                      })
+                                  } catch (_: Exception) {
+                                      try { stopService(Intent(context, VeloDropScreenService::class.java)) } catch (_: Exception) {}
+                                  }
+                                  VeloDropScreenService.latestFrameBase64 = ""
+                                  setStatus("Screen casting stopped.")
+                              }
+                          }
+
+                          val closeBubbleBtn = Button(context).apply {
+                              text = "Close Bubble"
+                              setTextColor(Color.parseColor("#FECDD3"))
+                              textSize = 11f
+                              isAllCaps = false
+                              background = GradientDrawable().apply {
+                                  cornerRadius = dp(10).toFloat()
+                                  setColor(Color.parseColor("#1E293B"))
+                                  setStroke(dp(1), Color.parseColor("#FB7185"))
+                              }
+                              layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f)
+                              setOnClickListener {
+                                  runningTask.set(false)
+                                  wakeMode = false
+                                  stopSpeaking()
+                                  stopSelf()
+                              }
+                          }
+
+                          addView(stopCastBtn)
+                          addView(closeBubbleBtn)
+                      }
+                      addView(footerRow)
                   }
 
                   chatPanel = panel
