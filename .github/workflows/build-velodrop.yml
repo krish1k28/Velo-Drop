@@ -39,18 +39,33 @@ jobs:
           if [ ! -f "$ANDROID_DIR/app/src/main/res/xml/accessibility_service_config.xml" ]; then
             printf '<?xml version="1.0" encoding="utf-8"?>\n<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android" android:accessibilityEventTypes="typeAllMask" android:accessibilityFeedbackType="feedbackGeneric" android:canPerformGestures="true" android:canRetrieveWindowContent="true" android:notificationTimeout="100" />\n' > "$ANDROID_DIR/app/src/main/res/xml/accessibility_service_config.xml"
           fi
+
           cat << 'EOF' > "$JAVA_DIR/VeloDropAccessibilityService.kt"
           package com.velodrop.app
 
           import android.accessibilityservice.AccessibilityService
           import android.accessibilityservice.GestureDescription
+          import android.graphics.Color
           import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
           import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
 
           class VeloDropAccessibilityService : AccessibilityService() {
               companion object {
                   var instance: VeloDropAccessibilityService? = null
               }
+
+              private val mainHandler = Handler(Looper.getMainLooper())
+              private var cursorView: View? = null
+              private var cursorParams: WindowManager.LayoutParams? = null
 
               override fun onServiceConnected() {
                   super.onServiceConnected()
@@ -59,16 +74,61 @@ jobs:
 
               override fun onDestroy() {
                   super.onDestroy()
+                  removeCursor()
                   instance = null
               }
 
               override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
               override fun onInterrupt() {}
 
+              private fun showCursorAt(px: Float, py: Float) {
+                  mainHandler.post {
+                      try {
+                          val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                          val size = (26 * resources.displayMetrics.density).toInt()
+                          if (cursorView == null) {
+                              cursorView = View(this).apply {
+                                  background = GradientDrawable().apply {
+                                      shape = GradientDrawable.OVAL
+                                      setColor(Color.parseColor("#CC22D3EE"))
+                                      setStroke(4, Color.WHITE)
+                                  }
+                              }
+                              cursorParams = WindowManager.LayoutParams(
+                                  size, size,
+                                  WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                                  PixelFormat.TRANSLUCENT
+                              ).apply {
+                                  gravity = Gravity.TOP or Gravity.START
+                              }
+                              wm.addView(cursorView, cursorParams)
+                          }
+                          cursorParams?.let { p ->
+                              p.x = (px - size / 2).toInt()
+                              p.y = (py - size / 2).toInt()
+                              wm.updateViewLayout(cursorView, p)
+                          }
+                          mainHandler.postDelayed({ removeCursor() }, 1400)
+                      } catch (_: Exception) {}
+                  }
+              }
+
+              private fun removeCursor() {
+                  try {
+                      cursorView?.let {
+                          val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                          wm.removeView(it)
+                      }
+                  } catch (_: Exception) {}
+                  cursorView = null
+              }
+
               fun tapAt(normX: Float, normY: Float) {
                   val dm = resources.displayMetrics
                   val x = normX.coerceIn(0f, 1f) * dm.widthPixels
                   val y = normY.coerceIn(0f, 1f) * dm.heightPixels
+                  showCursorAt(x, y)
                   val path = Path().apply { moveTo(x, y) }
                   val stroke = GestureDescription.StrokeDescription(path, 0, 60)
                   dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
@@ -76,27 +136,37 @@ jobs:
 
               fun swipe(x1: Float, y1: Float, x2: Float, y2: Float) {
                   val dm = resources.displayMetrics
+                  val sx = x1.coerceIn(0f, 1f) * dm.widthPixels
+                  val sy = y1.coerceIn(0f, 1f) * dm.heightPixels
+                  val ex = x2.coerceIn(0f, 1f) * dm.widthPixels
+                  val ey = y2.coerceIn(0f, 1f) * dm.heightPixels
+                  showCursorAt(ex, ey)
                   val path = Path().apply {
-                      moveTo(x1.coerceIn(0f, 1f) * dm.widthPixels, y1.coerceIn(0f, 1f) * dm.heightPixels)
-                      lineTo(x2.coerceIn(0f, 1f) * dm.widthPixels, y2.coerceIn(0f, 1f) * dm.heightPixels)
+                      moveTo(sx, sy)
+                      lineTo(ex, ey)
                   }
                   val stroke = GestureDescription.StrokeDescription(path, 0, 220)
                   dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
               }
 
-              fun pressHome() {
-                  performGlobalAction(GLOBAL_ACTION_HOME)
+              fun typeText(text: String) {
+                  try {
+                      val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                      if (focused != null) {
+                          val args = Bundle().apply {
+                              putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                          }
+                          focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                      }
+                  } catch (_: Exception) {}
               }
 
-              fun pressBack() {
-                  performGlobalAction(GLOBAL_ACTION_BACK)
-              }
-
-              fun openRecents() {
-                  performGlobalAction(GLOBAL_ACTION_RECENTS)
-              }
+              fun pressHome() { performGlobalAction(GLOBAL_ACTION_HOME) }
+              fun pressBack() { performGlobalAction(GLOBAL_ACTION_BACK) }
+              fun openRecents() { performGlobalAction(GLOBAL_ACTION_RECENTS) }
           }
           EOF
+
           cat << 'EOF' > "$JAVA_DIR/VeloDropBubbleService.kt"
           package com.velodrop.app
 
@@ -105,86 +175,197 @@ jobs:
           import android.graphics.Color
           import android.graphics.PixelFormat
           import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
           import android.os.Build
           import android.os.IBinder
           import android.view.Gravity
           import android.view.MotionEvent
           import android.view.View
           import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
           import android.widget.TextView
           import kotlin.math.abs
 
           class VeloDropBubbleService : Service() {
               private lateinit var windowManager: WindowManager
               private var bubbleView: View? = null
+              private var chatPanel: View? = null
+              private var isExpanded = false
 
               override fun onBind(intent: Intent?): IBinder? = null
+
+              private fun overlayType(): Int =
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                  else {
+                      @Suppress("DEPRECATION")
+                      WindowManager.LayoutParams.TYPE_PHONE
+                  }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
               override fun onCreate() {
                   super.onCreate()
                   windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
 
                   val bubble = TextView(this).apply {
-                      text = "VD"
+                      text = "✦"
                       setTextColor(Color.WHITE)
-                      textSize = 15f
+                      textSize = 24f
                       gravity = Gravity.CENTER
-                      background = GradientDrawable().apply {
+                      background = GradientDrawable(
+                          GradientDrawable.Orientation.TL_BR,
+                          intArrayOf(Color.parseColor("#06B6D4"), Color.parseColor("#6366F1"))
+                      ).apply {
                           shape = GradientDrawable.OVAL
-                          setColor(Color.parseColor("#06B6D4"))
-                          setStroke(4, Color.parseColor("#6366F1"))
+                          setStroke(dp(2), Color.parseColor("#A5F3FC"))
                       }
-                      elevation = 12f
+                      elevation = dp(10).toFloat()
                   }
 
-                  val sizePx = (56 * resources.displayMetrics.density).toInt()
-                  val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                  } else {
-                      @Suppress("DEPRECATION")
-                      WindowManager.LayoutParams.TYPE_PHONE
-                  }
-
-                  val params = WindowManager.LayoutParams(
-                      sizePx,
-                      sizePx,
-                      overlayType,
+                  val bubbleParams = WindowManager.LayoutParams(
+                      dp(58), dp(58), overlayType(),
                       WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                       PixelFormat.TRANSLUCENT
                   ).apply {
                       gravity = Gravity.TOP or Gravity.START
-                      x = 40
-                      y = 300
+                      x = dp(16)
+                      y = dp(180)
                   }
 
-                  var initialX = 0
-                  var initialY = 0
-                  var initialTouchX = 0f
-                  var initialTouchY = 0f
+                  val input = EditText(this).apply {
+                      hint = "Ask or command VeloDrop..."
+                      setHintTextColor(Color.parseColor("#94A3B8"))
+                      setTextColor(Color.WHITE)
+                      textSize = 13f
+                      setPadding(dp(12), dp(8), dp(12), dp(8))
+                      background = GradientDrawable().apply {
+                          cornerRadius = dp(12).toFloat()
+                          setColor(Color.parseColor("#0F172A"))
+                          setStroke(dp(1), Color.parseColor("#334155"))
+                      }
+                  }
 
+                  val statusText = TextView(this).apply {
+                      text = "Ready — type or tap Mic"
+                      setTextColor(Color.parseColor("#CBD5E1"))
+                      textSize = 12f
+                      setPadding(dp(4), dp(4), dp(4), dp(8))
+                  }
+
+                  val header = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      val title = TextView(context).apply {
+                          text = "✦ VeloDrop AI"
+                          setTextColor(Color.parseColor("#67E8F9"))
+                          textSize = 14f
+                          layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                      }
+                      val openBtn = TextView(context).apply {
+                          text = "↗"
+                          setTextColor(Color.WHITE)
+                          textSize = 16f
+                          setPadding(dp(10), dp(4), dp(10), dp(4))
+                          setOnClickListener {
+                              togglePanel()
+                              startActivity(Intent(context, MainActivity::class.java).apply {
+                                  addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                              })
+                          }
+                      }
+                      val closeBtn = TextView(context).apply {
+                          text = "×"
+                          setTextColor(Color.parseColor("#FDA4AF"))
+                          textSize = 20f
+                          setPadding(dp(8), dp(2), dp(4), dp(2))
+                          setOnClickListener { togglePanel() }
+                      }
+                      addView(title)
+                      addView(openBtn)
+                      addView(closeBtn)
+                  }
+
+                  val btnRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      val micBtn = Button(context).apply {
+                          text = "Mic"
+                          setTextColor(Color.WHITE)
+                          textSize = 12f
+                          background = GradientDrawable().apply {
+                              cornerRadius = dp(10).toFloat()
+                              setColor(Color.parseColor("#4F46E5"))
+                          }
+                          layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) }
+                          setOnClickListener {
+                              togglePanel()
+                              startActivity(Intent(context, MainActivity::class.java).apply {
+                                  putExtra("AUTO_VOICE", true)
+                                  addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                              })
+                          }
+                      }
+                      val sendBtn = Button(context).apply {
+                          text = "Send"
+                          setTextColor(Color.parseColor("#082F49"))
+                          textSize = 12f
+                          background = GradientDrawable().apply {
+                              cornerRadius = dp(10).toFloat()
+                              setColor(Color.parseColor("#22D3EE"))
+                          }
+                          layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
+                          setOnClickListener {
+                              val cmd = input.text.toString().trim()
+                              if (cmd.isNotEmpty()) {
+                                  input.setText("")
+                                  statusText.text = "Running: $cmd"
+                                  executeQuickCommand(cmd)
+                              }
+                          }
+                      }
+                      addView(micBtn)
+                      addView(sendBtn)
+                  }
+
+                  val panel = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(14), dp(12), dp(14), dp(12))
+                      background = GradientDrawable().apply {
+                          cornerRadius = dp(20).toFloat()
+                          setColor(Color.parseColor("#E6070B14"))
+                          setStroke(dp(1), Color.parseColor("#22D3EE"))
+                      }
+                      elevation = dp(14).toFloat()
+                      addView(header)
+                      addView(statusText)
+                      addView(input, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                          bottomMargin = dp(8)
+                      })
+                      addView(btnRow)
+                  }
+
+                  chatPanel = panel
+                  bubbleView = bubble
+
+                  var ix = 0; var iy = 0; var tx = 0f; var ty = 0f
                   bubble.setOnTouchListener { _, event ->
                       when (event.action) {
                           MotionEvent.ACTION_DOWN -> {
-                              initialX = params.x
-                              initialY = params.y
-                              initialTouchX = event.rawX
-                              initialTouchY = event.rawY
+                              ix = bubbleParams.x; iy = bubbleParams.y
+                              tx = event.rawX; ty = event.rawY
                               true
                           }
                           MotionEvent.ACTION_MOVE -> {
-                              params.x = initialX + (event.rawX - initialTouchX).toInt()
-                              params.y = initialY + (event.rawY - initialTouchY).toInt()
-                              windowManager.updateViewLayout(bubble, params)
+                              bubbleParams.x = ix + (event.rawX - tx).toInt()
+                              bubbleParams.y = iy + (event.rawY - ty).toInt()
+                              windowManager.updateViewLayout(bubble, bubbleParams)
                               true
                           }
                           MotionEvent.ACTION_UP -> {
-                              val movedX = abs(event.rawX - initialTouchX)
-                              val movedY = abs(event.rawY - initialTouchY)
-                              if (movedX < 12 && movedY < 12) {
-                                  val openIntent = Intent(this, MainActivity::class.java).apply {
-                                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                                  }
-                                  startActivity(openIntent)
+                              if (abs(event.rawX - tx) < 12 && abs(event.rawY - ty) < 12) {
+                                  togglePanel()
                               }
                               true
                           }
@@ -192,17 +373,289 @@ jobs:
                       }
                   }
 
-                  bubbleView = bubble
-                  windowManager.addView(bubbleView, params)
+                  windowManager.addView(bubbleView, bubbleParams)
+              }
+
+              private fun togglePanel() {
+                  val panel = chatPanel ?: return
+                  if (isExpanded) {
+                      try { windowManager.removeView(panel) } catch (_: Exception) {}
+                      isExpanded = false
+                  } else {
+                      val p = WindowManager.LayoutParams(
+                          dp(300), WindowManager.LayoutParams.WRAP_CONTENT,
+                          overlayType(),
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                          PixelFormat.TRANSLUCENT
+                      ).apply {
+                          gravity = Gravity.CENTER
+                      }
+                      try {
+                          windowManager.addView(panel, p)
+                          isExpanded = true
+                      } catch (_: Exception) {}
+                  }
+              }
+
+              private fun executeQuickCommand(cmd: String) {
+                  val low = cmd.lowercase()
+                  if ("youtube" in low && listOf("search", "find", "play", "watch", "look up").any { it in low }) {
+                      val q = cmd.replace(Regex("\\b(search|find|play|watch|for|me|a|good|video|on|youtube|please|in)\\b", RegexOption.IGNORE_CASE), " ").trim()
+                      val uri = Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q.ifEmpty { cmd }))
+                      val yt = Intent(Intent.ACTION_VIEW, uri).setPackage("com.google.android.youtube").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      try { startActivity(yt) } catch (_: Exception) {
+                          startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                      }
+                      return
+                  }
+                  if (low.startsWith("type ")) {
+                      VeloDropAccessibilityService.instance?.typeText(cmd.substring(5))
+                      return
+                  }
+                  if ("close" in low || "go home" in low) {
+                      val svc = VeloDropAccessibilityService.instance
+                      if (svc != null) svc.pressHome()
+                      else startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                      return
+                  }
+                  if ("go back" in low) {
+                      VeloDropAccessibilityService.instance?.pressBack()
+                      return
+                  }
+                  if (low.startsWith("search ") || "google" in low) {
+                      val q = cmd.replace(Regex("^(open|search|google)\\s+", RegexOption.IGNORE_CASE), "")
+                      startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q))).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                      return
+                  }
+                  startActivity(Intent(this, MainActivity::class.java).apply {
+                      putExtra("BUBBLE_CMD", cmd)
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                  })
               }
 
               override fun onDestroy() {
                   super.onDestroy()
-                  bubbleView?.let { windowManager.removeView(it) }
-                  bubbleView = null
+                  bubbleView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
+                  chatPanel?.let { if (isExpanded) try { windowManager.removeView(it) } catch (_: Exception) {} }
               }
           }
           EOF
+
+          cat << 'EOF' > "$JAVA_DIR/MainActivity.kt"
+          package com.velodrop.app
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.speech.RecognizerIntent
+          import android.webkit.JavascriptInterface
+          import android.webkit.PermissionRequest
+          import android.webkit.WebChromeClient
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+
+          class MainActivity : AppCompatActivity() {
+              private lateinit var projectionManager: MediaProjectionManager
+              private lateinit var webView: WebView
+
+              private val screenCaptureLauncher = registerForActivityResult(
+                  ActivityResultContracts.StartActivityForResult()
+              ) { result ->
+                  if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+                      startFloatingBubble()
+                      webView.post {
+                          webView.evaluateJavascript("window.onAndroidScreenGranted && window.onAndroidScreenGranted();", null)
+                      }
+                  }
+              }
+
+              private val voiceLauncher = registerForActivityResult(
+                  ActivityResultContracts.StartActivityForResult()
+              ) { result ->
+                  if (result.resultCode == Activity.RESULT_OK) {
+                      val spoken = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+                      if (!spoken.isNullOrBlank()) {
+                          val safe = spoken.replace("\\", "\\\\").replace("'", "\\'")
+                          webView.post {
+                              webView.evaluateJavascript("if (typeof executeCommand === 'function') executeCommand('$safe', 'Voice');", null)
+                          }
+                      }
+                  }
+              }
+
+              private fun startFloatingBubble() {
+                  if (Settings.canDrawOverlays(this)) {
+                      startService(Intent(this, VeloDropBubbleService::class.java))
+                  }
+              }
+
+              private fun launchVoicePrompt() {
+                  try {
+                      val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                          putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                          putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to VeloDrop AI...")
+                      }
+                      voiceLauncher.launch(i)
+                  } catch (_: Exception) {}
+              }
+
+              inner class VeloDropBridge {
+                  @JavascriptInterface
+                  fun startScreenCapture() {
+                      runOnUiThread { screenCaptureLauncher.launch(projectionManager.createScreenCaptureIntent()) }
+                  }
+
+                  @JavascriptInterface
+                  fun startBubble() {
+                      runOnUiThread {
+                          if (!Settings.canDrawOverlays(this@MainActivity)) {
+                              startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                          } else {
+                              startFloatingBubble()
+                          }
+                      }
+                  }
+
+                  @JavascriptInterface
+                  fun performTap(x: Float, y: Float) {
+                      VeloDropAccessibilityService.instance?.tapAt(x, y)
+                  }
+
+                  @JavascriptInterface
+                  fun performSwipe(x1: Float, y1: Float, x2: Float, y2: Float) {
+                      VeloDropAccessibilityService.instance?.swipe(x1, y1, x2, y2)
+                  }
+
+                  @JavascriptInterface
+                  fun performType(text: String) {
+                      VeloDropAccessibilityService.instance?.typeText(text)
+                  }
+
+                  @JavascriptInterface
+                  fun goHome() {
+                      val svc = VeloDropAccessibilityService.instance
+                      if (svc != null) svc.pressHome()
+                      else startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                  }
+
+                  @JavascriptInterface
+                  fun goBack() { VeloDropAccessibilityService.instance?.pressBack() }
+
+                  @JavascriptInterface
+                  fun openRecents() { VeloDropAccessibilityService.instance?.openRecents() }
+
+                  @JavascriptInterface
+                  fun closeApp() { goHome() }
+
+                  @JavascriptInterface
+                  fun openApp(command: String): Boolean {
+                      val lower = command.lowercase()
+                      if ("close" in lower && ("app" in lower || "this" in lower)) {
+                          closeApp()
+                          return true
+                      }
+                      if ("youtube" in lower && listOf("search", "find", "play", "watch", "look up").any { it in lower }) {
+                          val q = command.replace(Regex("\\b(search|find|play|watch|for|me|a|good|video|on|youtube|please|in)\\b", RegexOption.IGNORE_CASE), " ").trim()
+                          val uri = Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q.ifEmpty { command }))
+                          val yt = Intent(Intent.ACTION_VIEW, uri).setPackage("com.google.android.youtube").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          try { startActivity(yt) } catch (_: Exception) {
+                              startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                          }
+                          return true
+                      }
+                      if (lower.startsWith("search ") || "google" in lower) {
+                          val q = command.replace(Regex("^(open|search|google)\\s+", RegexOption.IGNORE_CASE), "")
+                          startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q))).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                          return true
+                      }
+                      val known = mapOf(
+                          "youtube" to "com.google.android.youtube",
+                          "roblox" to "com.roblox.client",
+                          "chrome" to "com.android.chrome",
+                          "whatsapp" to "com.whatsapp",
+                          "instagram" to "com.instagram.android",
+                          "spotify" to "com.spotify.music",
+                          "gmail" to "com.google.android.gm",
+                          "maps" to "com.google.android.apps.maps",
+                          "play store" to "com.android.vending"
+                      )
+                      if ("settings" in lower) {
+                          startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                          return true
+                      }
+                      for ((name, pkg) in known) {
+                          if (name in lower) {
+                              val launch = packageManager.getLaunchIntentForPackage(pkg)
+                              if (launch != null) {
+                                  launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                  startActivity(launch)
+                                  return true
+                              }
+                          }
+                      }
+                      return false
+                  }
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  handleIncomingIntent(intent)
+              }
+
+              private fun handleIncomingIntent(intent: Intent?) {
+                  if (intent?.getBooleanExtra("AUTO_VOICE", false) == true) {
+                      launchVoicePrompt()
+                  }
+                  val cmd = intent?.getStringExtra("BUBBLE_CMD")
+                  if (!cmd.isNullOrBlank()) {
+                      val safe = cmd.replace("\\", "\\\\").replace("'", "\\'")
+                      webView.post {
+                          webView.evaluateJavascript("if (typeof executeCommand === 'function') executeCommand('$safe', 'Bubble');", null)
+                      }
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 101)
+                  }
+
+                  if (Settings.canDrawOverlays(this)) {
+                      startFloatingBubble()
+                  }
+
+                  webView = WebView(this).apply {
+                      settings.javaScriptEnabled = true
+                      settings.domStorageEnabled = true
+                      settings.mediaPlaybackRequiresUserGesture = false
+                      webViewClient = WebViewClient()
+                      webChromeClient = object : WebChromeClient() {
+                          override fun onPermissionRequest(request: PermissionRequest) {
+                              runOnUiThread { request.grant(request.resources) }
+                          }
+                      }
+                      addJavascriptInterface(VeloDropBridge(), "VeloDropAndroid")
+                      loadUrl("file:///android_asset/velodrop.html")
+                  }
+                  setContentView(webView)
+                  handleIncomingIntent(intent)
+              }
+          }
+          EOF
+
           cd "$ANDROID_DIR"
           if [ ! -f gradle.properties ]; then
             printf 'android.useAndroidX=true\nandroid.enableJetifier=true\n' > gradle.properties
