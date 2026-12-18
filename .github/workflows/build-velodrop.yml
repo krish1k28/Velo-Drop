@@ -424,8 +424,6 @@ jobs:
           import android.provider.Settings
           import android.speech.RecognitionListener
           import android.speech.RecognizerIntent
-          import android.speech.tts.TextToSpeech
-          import java.util.Locale
           import android.speech.SpeechRecognizer
           import android.speech.tts.TextToSpeech
           import android.view.Gravity
@@ -1379,6 +1377,8 @@ jobs:
           import android.os.Bundle
           import android.provider.Settings
           import android.speech.RecognizerIntent
+          import android.speech.tts.TextToSpeech
+          import java.util.Locale
           import android.webkit.JavascriptInterface
           import android.webkit.PermissionRequest
           import android.webkit.WebChromeClient
