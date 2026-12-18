@@ -27,9 +27,16 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            startFloatingBubble()
             webView.post {
                 webView.evaluateJavascript("window.onAndroidScreenGranted && window.onAndroidScreenGranted();", null)
             }
+        }
+    }
+
+    private fun startFloatingBubble() {
+        if (Settings.canDrawOverlays(this)) {
+            startService(Intent(this, VeloDropBubbleService::class.java))
         }
     }
 
@@ -38,6 +45,21 @@ class MainActivity : AppCompatActivity() {
         fun startScreenCapture() {
             runOnUiThread {
                 screenCaptureLauncher.launch(projectionManager.createScreenCaptureIntent())
+            }
+        }
+
+        @JavascriptInterface
+        fun startBubble() {
+            runOnUiThread {
+                if (!Settings.canDrawOverlays(this@MainActivity)) {
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName")
+                    )
+                    startActivity(intent)
+                } else {
+                    startFloatingBubble()
+                }
             }
         }
 
@@ -52,8 +74,41 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun goHome() {
+            val svc = VeloDropAccessibilityService.instance
+            if (svc != null) {
+                svc.pressHome()
+            } else {
+                val home = Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_HOME)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(home)
+            }
+        }
+
+        @JavascriptInterface
+        fun goBack() {
+            VeloDropAccessibilityService.instance?.pressBack()
+        }
+
+        @JavascriptInterface
+        fun openRecents() {
+            VeloDropAccessibilityService.instance?.openRecents()
+        }
+
+        @JavascriptInterface
+        fun closeApp() {
+            goHome()
+        }
+
+        @JavascriptInterface
         fun openApp(command: String): Boolean {
             val lower = command.lowercase()
+            if ("close" in lower && ("app" in lower || "this" in lower)) {
+                closeApp()
+                return true
+            }
             if (lower.startsWith("search ") || "google" in lower) {
                 val q = command.replace(Regex("^(open|search|google)\\s+", RegexOption.IGNORE_CASE), "")
                 val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q)))
@@ -61,20 +116,33 @@ class MainActivity : AppCompatActivity() {
                 startActivity(intent)
                 return true
             }
-            val pkg = when {
-                "youtube" in lower -> "com.google.android.youtube"
-                "roblox" in lower -> "com.roblox.client"
-                "chrome" in lower -> "com.android.chrome"
-                "settings" in lower -> {
-                    startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    return true
-                }
-                else -> return false
+            val knownPackages = mapOf(
+                "youtube" to "com.google.android.youtube",
+                "roblox" to "com.roblox.client",
+                "chrome" to "com.android.chrome",
+                "whatsapp" to "com.whatsapp",
+                "instagram" to "com.instagram.android",
+                "spotify" to "com.spotify.music",
+                "gmail" to "com.google.android.gm",
+                "maps" to "com.google.android.apps.maps",
+                "camera" to "com.android.camera",
+                "play store" to "com.android.vending"
+            )
+            if ("settings" in lower) {
+                startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                return true
             }
-            val intent = packageManager.getLaunchIntentForPackage(pkg) ?: return false
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(intent)
-            return true
+            for ((name, pkg) in knownPackages) {
+                if (name in lower) {
+                    val launch = packageManager.getLaunchIntentForPackage(pkg)
+                    if (launch != null) {
+                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(launch)
+                        return true
+                    }
+                }
+            }
+            return false
         }
     }
 
@@ -84,6 +152,14 @@ class MainActivity : AppCompatActivity() {
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 101)
+        }
+
+        if (!Settings.canDrawOverlays(this)) {
+            startActivity(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+            )
+        } else {
+            startFloatingBubble()
         }
 
         webView = WebView(this).apply {
@@ -102,4 +178,3 @@ class MainActivity : AppCompatActivity() {
         setContentView(webView)
     }
 }
-
