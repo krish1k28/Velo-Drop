@@ -44,6 +44,14 @@ jobs:
               s = s.replace('</application>', '    <service android:name=".VeloDropScreenService" android:foregroundServiceType="mediaProjection" android:exported="false" />\n    </application>', 1)
           if 'VeloDropBubbleService' not in s:
               s = s.replace('</application>', '    <service android:name=".VeloDropBubbleService" android:exported="false" />\n    </application>', 1)
+          if 'android.permission.RECORD_AUDIO' not in s:
+              s = s.replace('<application', '    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <application', 1)
+          if 'android.permission.MODIFY_AUDIO_SETTINGS' not in s:
+              s = s.replace('<application', '    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <application', 1)
+          if 'android.permission.INTERNET' not in s:
+              s = s.replace('<application', '    <uses-permission android:name="android.permission.INTERNET" />\n    <application', 1)
+          if 'android.speech.RecognitionService' not in s:
+              s = s.replace('<application', '    <queries><intent><action android:name="android.speech.RecognitionService" /></intent></queries>\n    <application', 1)
           open(p, 'w').write(s)
           PY
           if [ ! -f "$ANDROID_DIR/app/src/main/res/xml/accessibility_service_config.xml" ]; then
@@ -283,16 +291,108 @@ jobs:
                   dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
               }
 
+              private fun findEditableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+                  if (node == null) return null
+                  if (node.isEditable && node.isVisibleToUser) return node
+                  for (i in 0 until node.childCount) {
+                      val found = findEditableNode(node.getChild(i))
+                      if (found != null) return found
+                  }
+                  return null
+              }
+
               fun typeText(text: String) {
                   try {
-                      val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                      if (focused != null) {
-                          val args = Bundle().apply {
-                              putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-                          }
-                          focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                      val root = rootInActiveWindow ?: return
+                      val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findEditableNode(root) ?: return
+                      target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                      val args = Bundle().apply {
+                          putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                      }
+                      target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                  } catch (_: Exception) {}
+              }
+
+              fun pressEnter() {
+                  try {
+                      val root = rootInActiveWindow ?: return
+                      val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findEditableNode(root) ?: return
+                      if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                          target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
                       }
                   } catch (_: Exception) {}
+              }
+
+              fun tapElementByText(query: String): Boolean {
+                  val q = query.trim().lowercase()
+                  if (q.isEmpty()) return false
+                  val root = rootInActiveWindow ?: return false
+                  val dm = resources.displayMetrics
+                  var bestNode: AccessibilityNodeInfo? = null
+                  val rect = android.graphics.Rect()
+                  fun walk(node: AccessibilityNodeInfo?) {
+                      if (node == null || bestNode != null) return
+                      val t = (node.text?.toString() ?: "").trim()
+                      val d = (node.contentDescription?.toString() ?: "").trim()
+                      val label = if (t.isNotEmpty()) t else d
+                      if (node.isVisibleToUser && label.isNotEmpty() && label.lowercase().contains(q)) {
+                          bestNode = node
+                          return
+                      }
+                      for (i in 0 until node.childCount) walk(node.getChild(i))
+                  }
+                  walk(root)
+                  val found = bestNode ?: return false
+                  found.getBoundsInScreen(rect)
+                  if (rect.width() > 0 && rect.height() > 0 && dm.widthPixels > 0 && dm.heightPixels > 0) {
+                      tapAt(rect.exactCenterX() / dm.widthPixels, rect.exactCenterY() / dm.heightPixels)
+                      return true
+                  }
+                  var cur: AccessibilityNodeInfo? = found
+                  while (cur != null) {
+                      if (cur.isClickable) return cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                      cur = cur.parent
+                  }
+                  return false
+              }
+
+              fun getScreenNodesSummary(): String {
+                  val root = rootInActiveWindow ?: return "Screen tree unavailable."
+                  val dm = resources.displayMetrics
+                  if (dm.widthPixels <= 0 || dm.heightPixels <= 0) return ""
+                  val sb = StringBuilder()
+                  sb.append("Active app: ").append(root.packageName ?: "unknown").append("\n")
+                  sb.append("Visible elements (normalized 0..1 coords):\n")
+                  val rect = android.graphics.Rect()
+                  var count = 0
+                  fun walk(node: AccessibilityNodeInfo?) {
+                      if (node == null || count >= 55) return
+                      if (node.isVisibleToUser) {
+                          val text = (node.text?.toString() ?: "").replace("\n", " ").trim()
+                          val desc = (node.contentDescription?.toString() ?: "").replace("\n", " ").trim()
+                          val label = when {
+                              text.isNotEmpty() -> text
+                              desc.isNotEmpty() -> desc
+                              else -> ""
+                          }
+                          if (label.isNotEmpty() && (node.isClickable || node.isEditable || label.length in 2..90)) {
+                              node.getBoundsInScreen(rect)
+                              if (rect.width() > 0 && rect.height() > 0) {
+                                  val nx = "%.2f".format(java.util.Locale.US, rect.exactCenterX() / dm.widthPixels)
+                                  val ny = "%.2f".format(java.util.Locale.US, rect.exactCenterY() / dm.heightPixels)
+                                  val flags = mutableListOf<String>()
+                                  if (node.isClickable) flags.add("click")
+                                  if (node.isEditable) flags.add("input")
+                                  val flagStr = if (flags.isNotEmpty()) " [" + flags.joinToString(",") + "]" else ""
+                                  sb.append("- \"").append(label.take(70)).append("\"").append(flagStr).append(" (").append(nx).append(",").append(ny).append(")\n")
+                                  count++
+                              }
+                          }
+                      }
+                      for (i in 0 until node.childCount) walk(node.getChild(i))
+                  }
+                  walk(root)
+                  return sb.toString()
               }
 
               fun pressHome() { performGlobalAction(GLOBAL_ACTION_HOME) }
@@ -305,6 +405,9 @@ jobs:
           package com.velodrop.app
 
           import android.app.Service
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.ContentValues
           import android.content.Context
           import android.content.Intent
           import android.graphics.Color
@@ -312,10 +415,19 @@ jobs:
           import android.graphics.drawable.GradientDrawable
           import android.net.Uri
           import android.os.Build
+          import android.os.Bundle
+          import android.os.Environment
           import android.os.Handler
           import android.os.IBinder
           import android.os.Looper
+          import android.provider.MediaStore
           import android.provider.Settings
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.tts.TextToSpeech
+          import java.util.Locale
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
           import android.view.Gravity
           import android.view.MotionEvent
           import android.view.View
@@ -327,22 +439,76 @@ jobs:
           import org.json.JSONArray
           import org.json.JSONObject
           import java.io.BufferedReader
+          import java.io.File
           import java.io.InputStreamReader
           import java.net.HttpURLConnection
           import java.net.URL
+          import java.util.Locale
           import java.util.concurrent.atomic.AtomicBoolean
           import kotlin.math.abs
 
-          class VeloDropBubbleService : Service() {
+          class VeloDropBubbleService : Service(), TextToSpeech.OnInitListener {
               private lateinit var windowManager: WindowManager
               private val mainHandler = Handler(Looper.getMainLooper())
               private var bubbleView: View? = null
               private var chatPanel: View? = null
               private var statusTextView: TextView? = null
+              private var inputField: EditText? = null
+              private var micButton: TextView? = null
+              private var wakeButton: TextView? = null
+              private var speechRecognizer: SpeechRecognizer? = null
+              private var tts: TextToSpeech? = null
+              private var ttsReady = false
+              private var isListening = false
+              private var wakeMode = false
               private var isExpanded = false
               private val runningTask = AtomicBoolean(false)
 
               override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onInit(status: Int) {
+                  if (status == TextToSpeech.SUCCESS) {
+                      tts?.language = Locale.US
+                      tts?.setSpeechRate(1.03f)
+                      ttsReady = true
+                  }
+              }
+
+              private fun speakOut(text: String, onDone: (() -> Unit)? = null) {
+                  val clean = text.replace(Regex("```[\\s\\S]*?```"), " ").replace(Regex("[*_#`]"), "").trim()
+                  if (clean.isEmpty() || clean.startsWith("{")) {
+                      onDone?.invoke()
+                      return
+                  }
+                  mainHandler.post {
+                      if (!ttsReady || tts == null) {
+                          onDone?.invoke()
+                          return@post
+                      }
+                      try {
+                          val uttId = "velo_${System.currentTimeMillis()}"
+                          if (onDone != null) {
+                              tts?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+                                  override fun onStart(utteranceId: String?) {}
+                                  override fun onDone(utteranceId: String?) {
+                                      if (utteranceId == uttId) mainHandler.post { onDone() }
+                                  }
+                                  @Deprecated("Deprecated in Java")
+                                  override fun onError(utteranceId: String?) {
+                                      if (utteranceId == uttId) mainHandler.post { onDone() }
+                                  }
+                              })
+                          }
+                          tts?.speak(clean.take(450), TextToSpeech.QUEUE_FLUSH, null, uttId)
+                      } catch (_: Exception) {
+                          onDone?.invoke()
+                      }
+                  }
+              }
+
+              private fun stopSpeaking() {
+                  try { tts?.stop() } catch (_: Exception) {}
+              }
 
               private fun overlayType(): Int =
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
@@ -355,12 +521,145 @@ jobs:
               private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
               private fun setStatus(msg: String) {
-                  mainHandler.post { statusTextView?.text = msg }
+                  val clean = msg.trim()
+                  if (clean.startsWith("{") || clean.startsWith("```")) return
+                  mainHandler.post { statusTextView?.text = clean }
+              }
+
+              private fun setMicUi(active: Boolean) {
+                  mainHandler.post {
+                      isListening = active
+                      micButton?.text = if (active) "⏹" else "🎤"
+                      micButton?.background = GradientDrawable().apply {
+                          cornerRadius = dp(10).toFloat()
+                          setColor(Color.parseColor(if (active) "#BE123C" else "#1E293B"))
+                          setStroke(dp(1), Color.parseColor(if (active) "#FDA4AF" else "#334155"))
+                      }
+                  }
+              }
+
+              private fun setWakeUi(active: Boolean) {
+                  mainHandler.post {
+                      wakeMode = active
+                      wakeButton?.setTextColor(Color.parseColor(if (active) "#67E8F9" else "#94A3B8"))
+                      wakeButton?.text = if (active) "Wake On" else "Wake"
+                  }
+              }
+
+              private fun ensurePanelOpen() {
+                  mainHandler.post {
+                      if (!isExpanded) togglePanel()
+                  }
+              }
+
+              private fun handleSpokenText(rawText: String, fromWakeLoop: Boolean) {
+                  val text = rawText.trim()
+                  if (text.isEmpty()) return
+                  val low = text.lowercase(Locale.US)
+                  val wakeRegex = Regex("^\\s*(hi|hey|hello|yo|ok|okay)\\s+(velo|vilo|velow|velo\\s*drop)[,!.\\s]*", RegexOption.IGNORE_CASE)
+                  val matchedWake = wakeRegex.containsMatchIn(low)
+                  if (fromWakeLoop && !matchedWake) {
+                      scheduleWakeRestart(400L)
+                      return
+                  }
+                  if (matchedWake) {
+                      val remainder = text.replace(wakeRegex, "").trim()
+                      ensurePanelOpen()
+                      if (remainder.isEmpty()) {
+                          setStatus("Hey! I'm listening — what do you need?")
+                          speakOut("Hey! I'm listening, what do you need?") {
+                              startBubbleVoice(false)
+                          }
+                          return
+                      } else {
+                          inputField?.setText("")
+                          runAutonomousAgent(remainder, true)
+                          return
+                      }
+                  }
+                  inputField?.setText("")
+                  runAutonomousAgent(text, true)
+              }
+
+              private fun scheduleWakeRestart(delayMs: Long) {
+                  mainHandler.postDelayed({
+                      if (wakeMode && !isListening && !runningTask.get()) {
+                          startBubbleVoice(true)
+                      }
+                  }, delayMs)
+              }
+
+              private fun startBubbleVoice(isWakePass: Boolean) {
+                  mainHandler.post {
+                      stopSpeaking()
+                      if (isListening && !isWakePass) {
+                          try { speechRecognizer?.stopListening() } catch (_: Exception) {}
+                          setMicUi(false)
+                          return@post
+                      }
+                      if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                          setStatus("Speech recognition unavailable on this device.")
+                          setWakeUi(false)
+                          return@post
+                      }
+                      try {
+                          speechRecognizer?.destroy()
+                          speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                              setRecognitionListener(object : RecognitionListener {
+                                  override fun onReadyForSpeech(params: Bundle?) {
+                                      setMicUi(true)
+                                      if (!isWakePass) setStatus("Listening...")
+                                  }
+                                  override fun onBeginningOfSpeech() {}
+                                  override fun onRmsChanged(rmsdB: Float) {}
+                                  override fun onBufferReceived(buffer: ByteArray?) {}
+                                  override fun onEndOfSpeech() { setMicUi(false) }
+                                  override fun onError(error: Int) {
+                                      setMicUi(false)
+                                      if (isWakePass && wakeMode) {
+                                          val wait = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1400L else 600L
+                                          scheduleWakeRestart(wait)
+                                          return
+                                      }
+                                      val msg = when (error) {
+                                          SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Allow Microphone permission for VeloDrop in Android Settings."
+                                          SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that — tap 🎤 and try again."
+                                          SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error during voice input."
+                                          else -> "Voice input stopped — tap 🎤 to retry."
+                                      }
+                                      setStatus(msg)
+                                  }
+                                  override fun onResults(results: Bundle?) {
+                                      setMicUi(false)
+                                      val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim() ?: ""
+                                      handleSpokenText(spoken, isWakePass)
+                                  }
+                                  override fun onPartialResults(partialResults: Bundle?) {
+                                      if (!isWakePass) {
+                                          val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                                          if (!partial.isNullOrBlank()) inputField?.setText(partial)
+                                      }
+                                  }
+                                  override fun onEvent(eventType: Int, params: Bundle?) {}
+                              })
+                          }
+                          val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                              putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                              putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, !isWakePass)
+                              putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                          }
+                          speechRecognizer?.startListening(intent)
+                      } catch (_: Exception) {
+                          setMicUi(false)
+                          if (!isWakePass) setStatus("Check Microphone permission in Android Settings.")
+                      }
+                  }
               }
 
               override fun onCreate() {
                   super.onCreate()
                   windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+                  tts = TextToSpeech(this, this)
 
                   val bubble = TextView(this).apply {
                       text = "✦"
@@ -388,7 +687,7 @@ jobs:
                   }
 
                   val input = EditText(this).apply {
-                      hint = "Multi-step command (stays in current app)..."
+                      hint = "Ask anything or say \"Hi Velo\"..."
                       setHintTextColor(Color.parseColor("#94A3B8"))
                       setTextColor(Color.WHITE)
                       textSize = 13f
@@ -399,9 +698,10 @@ jobs:
                           setStroke(dp(1), Color.parseColor("#334155"))
                       }
                   }
+                  inputField = input
 
                   val statusText = TextView(this).apply {
-                      text = "Ready — runs in background without redirecting"
+                      text = "Ready — tap Wake to enable \"Hi Velo\""
                       setTextColor(Color.parseColor("#CBD5E1"))
                       textSize = 12f
                       setPadding(dp(4), dp(4), dp(4), dp(8))
@@ -412,11 +712,29 @@ jobs:
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER_VERTICAL
                       val title = TextView(context).apply {
-                          text = "✦ VeloDrop AI"
+                          text = "✦ VeloDrop"
                           setTextColor(Color.parseColor("#67E8F9"))
                           textSize = 14f
                           layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                       }
+                      val wakeBtn = TextView(context).apply {
+                          text = "Wake"
+                          setTextColor(Color.parseColor("#94A3B8"))
+                          textSize = 12f
+                          setPadding(dp(8), dp(4), dp(8), dp(4))
+                          setOnClickListener {
+                              if (wakeMode) {
+                                  setWakeUi(false)
+                                  try { speechRecognizer?.stopListening() } catch (_: Exception) {}
+                                  setStatus("Wake word off.")
+                              } else {
+                                  setWakeUi(true)
+                                  setStatus("Listening for \"Hi Velo\"...")
+                                  startBubbleVoice(true)
+                              }
+                          }
+                      }
+                      wakeButton = wakeBtn
                       val stopBtn = TextView(context).apply {
                           text = "Stop"
                           setTextColor(Color.parseColor("#FDA4AF"))
@@ -424,6 +742,7 @@ jobs:
                           setPadding(dp(8), dp(4), dp(8), dp(4))
                           setOnClickListener {
                               runningTask.set(false)
+                              stopSpeaking()
                               setStatus("Stopped.")
                           }
                       }
@@ -431,7 +750,7 @@ jobs:
                           text = "↗"
                           setTextColor(Color.WHITE)
                           textSize = 16f
-                          setPadding(dp(8), dp(4), dp(8), dp(4))
+                          setPadding(dp(6), dp(4), dp(6), dp(4))
                           setOnClickListener {
                               togglePanel()
                               startActivity(Intent(context, MainActivity::class.java).apply {
@@ -447,30 +766,50 @@ jobs:
                           setOnClickListener { togglePanel() }
                       }
                       addView(title)
+                      addView(wakeBtn)
                       addView(stopBtn)
                       addView(openBtn)
                       addView(closeBtn)
                   }
 
-                  val btnRow = LinearLayout(this).apply {
-                      orientation = LinearLayout.HORIZONTAL
-                      val sendBtn = Button(context).apply {
-                          text = "Run Multi-Step Command"
-                          setTextColor(Color.parseColor("#082F49"))
-                          textSize = 12f
-                          background = GradientDrawable().apply {
-                              cornerRadius = dp(10).toFloat()
-                              setColor(Color.parseColor("#22D3EE"))
-                          }
-                          layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
-                          setOnClickListener {
-                              val cmd = input.text.toString().trim()
-                              if (cmd.isNotEmpty()) {
-                                  input.setText("")
-                                  runMultiStepAgent(cmd)
-                              }
+                  val micBtn = TextView(this).apply {
+                      text = "🎤"
+                      gravity = Gravity.CENTER
+                      textSize = 16f
+                      background = GradientDrawable().apply {
+                          cornerRadius = dp(10).toFloat()
+                          setColor(Color.parseColor("#1E293B"))
+                          setStroke(dp(1), Color.parseColor("#334155"))
+                      }
+                      layoutParams = LinearLayout.LayoutParams(dp(44), dp(40)).apply {
+                          rightMargin = dp(8)
+                      }
+                      setOnClickListener { startBubbleVoice(false) }
+                  }
+                  micButton = micBtn
+
+                  val sendBtn = Button(this).apply {
+                      text = "Send"
+                      setTextColor(Color.parseColor("#082F49"))
+                      textSize = 12f
+                      background = GradientDrawable().apply {
+                          cornerRadius = dp(10).toFloat()
+                          setColor(Color.parseColor("#22D3EE"))
+                      }
+                      layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
+                      setOnClickListener {
+                          val cmd = input.text.toString().trim()
+                          if (cmd.isNotEmpty()) {
+                              input.setText("")
+                              handleSpokenText(cmd, false)
                           }
                       }
+                  }
+
+                  val btnRow = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      addView(micBtn)
                       addView(sendBtn)
                   }
 
@@ -528,7 +867,7 @@ jobs:
                       isExpanded = false
                   } else {
                       val p = WindowManager.LayoutParams(
-                          dp(310), WindowManager.LayoutParams.WRAP_CONTENT,
+                          dp(324), WindowManager.LayoutParams.WRAP_CONTENT,
                           overlayType(),
                           WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                           PixelFormat.TRANSLUCENT
@@ -542,12 +881,80 @@ jobs:
                   }
               }
 
-              private fun runMultiStepAgent(goal: String) {
-                  if (runningTask.get()) {
-                      runningTask.set(false)
+              private fun copyToClipboard(label: String, text: String) {
+                  mainHandler.post {
+                      try {
+                          val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                          cb.setPrimaryClip(ClipData.newPlainText(label, text))
+                      } catch (_: Exception) {}
                   }
+              }
+
+              private fun saveWebsiteFile(fileName: String, html: String): String {
+                  val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").let {
+                      if (it.endsWith(".html", ignoreCase = true)) it else "$it.html"
+                  }
+                  return try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                          val values = ContentValues().apply {
+                              put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                              put(MediaStore.Downloads.MIME_TYPE, "text/html")
+                              put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                          }
+                          val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                          if (uri != null) {
+                              contentResolver.openOutputStream(uri)?.use { it.write(html.toByteArray(Charsets.UTF_8)) }
+                              "Saved $safeName to Downloads"
+                          } else {
+                              copyToClipboard("Website HTML", html)
+                              "Copied $safeName HTML to clipboard"
+                          }
+                      } else {
+                          @Suppress("DEPRECATION")
+                          val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                          val f = File(dir, safeName)
+                          f.writeText(html, Charsets.UTF_8)
+                          "Saved $safeName to Downloads"
+                      }
+                  } catch (_: Exception) {
+                      copyToClipboard("Website HTML", html)
+                      "Copied website HTML to clipboard"
+                  }
+              }
+
+              private fun extractActionJson(raw: String): JSONObject? {
+                  val cleaned = raw
+                      .replace(Regex("^```(?:json)?\\s*", RegexOption.IGNORE_CASE), "")
+                      .replace(Regex("\\s*```$"), "")
+                      .trim()
+                  try { return JSONObject(cleaned) } catch (_: Exception) {}
+                  var depth = 0
+                  var start = -1
+                  for (i in cleaned.indices) {
+                      val c = cleaned[i]
+                      if (c == '{') {
+                          if (depth == 0) start = i
+                          depth++
+                      } else if (c == '}') {
+                          depth--
+                          if (depth == 0 && start >= 0) {
+                              val candidate = cleaned.substring(start, i + 1)
+                              try {
+                                  val obj = JSONObject(candidate)
+                                  if (obj.has("action")) return obj
+                              } catch (_: Exception) {}
+                              start = -1
+                          }
+                      }
+                  }
+                  return null
+              }
+
+              private fun runAutonomousAgent(goal: String, speakReply: Boolean) {
+                  runningTask.set(false)
+                  try { Thread.sleep(60) } catch (_: Exception) {}
                   runningTask.set(true)
-                  setStatus("Starting: $goal")
+                  setStatus("Thinking...")
 
                   Thread {
                       val prefs = getSharedPreferences("velodrop_prefs", Context.MODE_PRIVATE)
@@ -557,88 +964,223 @@ jobs:
                       val customRules = prefs.getString("customInstructions", "") ?: ""
 
                       if (apiKey.isBlank()) {
-                          executeFallbackCommand(goal)
+                          executeFallbackCommand(goal, speakReply)
                           runningTask.set(false)
+                          if (wakeMode) scheduleWakeRestart(1200L)
                           return@Thread
                       }
 
                       val history = mutableListOf<String>()
-                      for (step in 1..6) {
-                          if (!runningTask.get()) break
+                      var lastSignature = ""
+                      var repeatCount = 0
+
+                      while (runningTask.get()) {
                           val frame = VeloDropScreenService.latestFrameBase64
-                          setStatus("Step $step/6: Thinking...")
-                          val raw = callAiApi(provider, apiKey, model, goal, history, frame, customRules)
-                          if (raw.isBlank()) {
-                              setStatus("API error — check key in VeloDrop")
+                          val nodesSummary = VeloDropAccessibilityService.instance?.getScreenNodesSummary() ?: ""
+                          val result = callAiApi(provider, apiKey, model, goal, history, frame, nodesSummary, customRules, false)
+
+                          if (result.error != null) {
+                              setStatus(result.error)
+                              if (speakReply) speakOut(result.error)
                               break
                           }
-                          try {
-                              val jsonStart = raw.indexOf('{')
-                              val jsonEnd = raw.lastIndexOf('}')
-                              if (jsonStart < 0 || jsonEnd <= jsonStart) {
-                                  setStatus(raw.take(120))
+
+                          var obj = extractActionJson(result.text)
+                          if (obj == null) {
+                              val retry = callAiApi(provider, apiKey, model, goal, history, frame, nodesSummary, customRules, true)
+                              if (retry.error == null) obj = extractActionJson(retry.text)
+                          }
+
+                          if (obj == null) {
+                              if (history.isEmpty() && tryDirectSearchIntent(goal)) {
+                                  history.add("Opened search for: $goal")
+                                  Thread.sleep(2200L)
+                                  continue
+                              }
+                              val msg = "Couldn't complete that — try phrasing it a bit differently."
+                              setStatus(msg)
+                              if (speakReply) speakOut(msg)
+                              break
+                          }
+
+                          val action = obj.optString("action", "done").lowercase().trim()
+                          val target = obj.optString("target", "")
+                          val textArg = obj.optString("text", "")
+                          val reason = obj.optString("reason", "").trim()
+                          val waitMs = obj.optLong("waitMs", 1500L).coerceIn(250L, 6000L)
+
+                          val sig = "$action|$target|$textArg|${obj.optDouble("x", 0.5)}|${obj.optDouble("y", 0.5)}"
+                          if (sig == lastSignature && action != "wait") {
+                              repeatCount++
+                              if (repeatCount >= 4) {
+                                  val doneMsg = reason.ifEmpty { "Finished." }
+                                  setStatus(doneMsg)
+                                  if (speakReply) speakOut(doneMsg)
                                   break
                               }
-                              val obj = JSONObject(raw.substring(jsonStart, jsonEnd + 1))
-                              val action = obj.optString("action", "done").lowercase()
-                              val reason = obj.optString("reason", action)
-                              val waitMs = obj.optLong("waitMs", 1800L).coerceIn(300L, 5000L)
-                              history.add("Step $step: $action ($reason)")
-                              setStatus("Step $step: $reason")
+                          } else {
+                              repeatCount = 0
+                              lastSignature = sig
+                          }
 
-                              when (action) {
-                                  "done", "chat" -> {
-                                      setStatus(reason)
-                                      break
-                                  }
-                                  "search_google" -> {
-                                      val q = obj.optString("target", obj.optString("text", goal))
-                                      startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q))).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                                  }
-                                  "search_youtube" -> {
-                                      val q = obj.optString("target", obj.optString("text", goal))
-                                      val uri = Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q))
-                                      val yt = Intent(Intent.ACTION_VIEW, uri).setPackage("com.google.android.youtube").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                      try { startActivity(yt) } catch (_: Exception) {
-                                          startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                                      }
-                                  }
-                                  "open_app" -> {
-                                      openKnownApp(obj.optString("target", goal))
-                                  }
-                                  "tap" -> {
-                                      val x = obj.optDouble("x", 0.5).toFloat()
-                                      val y = obj.optDouble("y", 0.5).toFloat()
-                                      VeloDropAccessibilityService.instance?.tapAt(x, y)
-                                  }
-                                  "swipe" -> {
-                                      val x1 = obj.optDouble("x", 0.5).toFloat()
-                                      val y1 = obj.optDouble("y", 0.7).toFloat()
-                                      val x2 = obj.optDouble("x2", 0.5).toFloat()
-                                      val y2 = obj.optDouble("y2", 0.25).toFloat()
-                                      VeloDropAccessibilityService.instance?.swipe(x1, y1, x2, y2)
-                                  }
-                                  "type" -> {
-                                      VeloDropAccessibilityService.instance?.typeText(obj.optString("text", ""))
-                                  }
-                                  "go_home", "close_app" -> {
-                                      val svc = VeloDropAccessibilityService.instance
-                                      if (svc != null) svc.pressHome()
-                                      else startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                                  }
-                                  "go_back" -> VeloDropAccessibilityService.instance?.pressBack()
-                                  "open_recents" -> VeloDropAccessibilityService.instance?.openRecents()
-                                  "wait" -> { /* just sleep below */ }
-                              }
-                              Thread.sleep(waitMs)
-                          } catch (e: Exception) {
-                              setStatus("Step failed: ${e.message}")
+                          if (reason.isNotEmpty() && !reason.startsWith("{") && !reason.startsWith("```")) {
+                              setStatus(reason)
+                          }
+
+                          if (action == "done" || action == "chat") {
+                              val finalMsg = reason.ifEmpty { "Done." }
+                              setStatus(finalMsg)
+                              if (speakReply) speakOut(finalMsg)
                               break
+                          }
+
+                          try {
+                              val outcome = performAction(action, obj, target, textArg, goal)
+                              if (outcome.isNotEmpty()) {
+                                  setStatus(outcome)
+                                  if (speakReply && action in setOf("build_website", "write_email", "copy_text")) {
+                                      speakOut(outcome)
+                                  }
+                              }
+                              history.add("$action(${target.ifEmpty { textArg }.take(40)}) -> ${outcome.ifEmpty { reason }.take(60)}")
+                          } catch (_: Exception) {
+                              history.add("$action failed")
+                          }
+
+                          if (action in setOf("build_website", "write_email")) break
+
+                          val sleepChunk = 200L
+                          var slept = 0L
+                          while (slept < waitMs && runningTask.get()) {
+                              Thread.sleep(sleepChunk)
+                              slept += sleepChunk
                           }
                       }
                       runningTask.set(false)
+                      if (wakeMode) scheduleWakeRestart(1000L)
                   }.start()
               }
+
+              private fun performAction(action: String, obj: JSONObject, target: String, textArg: String, goal: String): String {
+                  val svc = VeloDropAccessibilityService.instance
+                  when (action) {
+                      "search_google" -> {
+                          val q = target.ifEmpty { textArg.ifEmpty { goal } }
+                          val uri = Uri.parse("https://www.google.com/search?q=" + Uri.encode(q))
+                          startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                          return "Searching Google..."
+                      }
+                      "search_youtube" -> {
+                          val q = target.ifEmpty { textArg.ifEmpty { goal } }
+                          val uri = Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q))
+                          val yt = Intent(Intent.ACTION_VIEW, uri).setPackage("com.google.android.youtube").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          try { startActivity(yt) } catch (_: Exception) {
+                              startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                          }
+                          return "Searching YouTube..."
+                      }
+                      "open_url" -> {
+                          var u = target.ifEmpty { textArg }.trim()
+                          if (u.isNotEmpty()) {
+                              if (!u.startsWith("http://") && !u.startsWith("https://")) u = "https://$u"
+                              startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                          }
+                          return "Opening link..."
+                      }
+                      "build_website" -> {
+                          val html = obj.optString("html", textArg)
+                          val fileName = obj.optString("filename", "velodrop-site-${System.currentTimeMillis() / 1000}.html")
+                          if (html.isNotBlank()) {
+                              copyToClipboard("Website HTML", html)
+                              val msg = saveWebsiteFile(fileName, html)
+                              return "$msg (and copied to clipboard)"
+                          }
+                          return "Website code was empty."
+                      }
+                      "write_email" -> {
+                          val toAddr = target.trim()
+                          val subject = obj.optString("subject", "")
+                          val body = textArg.ifEmpty { obj.optString("body", "") }
+                          copyToClipboard("Email Draft", body)
+                          val mailIntent = Intent(Intent.ACTION_SENDTO).apply {
+                              data = Uri.parse("mailto:${Uri.encode(toAddr)}")
+                              putExtra(Intent.EXTRA_SUBJECT, subject)
+                              putExtra(Intent.EXTRA_TEXT, body)
+                              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          }
+                          return try {
+                              startActivity(mailIntent)
+                              "Opened email draft for review (copied too)."
+                          } catch (_: Exception) {
+                              "Copied email draft to clipboard."
+                          }
+                      }
+                      "copy_text" -> {
+                          copyToClipboard("VeloDrop", textArg.ifEmpty { target })
+                          return "Copied to clipboard."
+                      }
+                      "open_app" -> { openKnownApp(target.ifEmpty { goal }); return "" }
+                      "tap_text" -> {
+                          val tapped = svc?.tapElementByText(target.ifEmpty { textArg }) ?: false
+                          if (!tapped && obj.has("x") && obj.has("y")) {
+                              svc?.tapAt(obj.optDouble("x", 0.5).toFloat(), obj.optDouble("y", 0.5).toFloat())
+                          }
+                          return ""
+                      }
+                      "tap" -> {
+                          val x = obj.optDouble("x", 0.5).toFloat()
+                          val y = obj.optDouble("y", 0.5).toFloat()
+                          svc?.tapAt(x, y)
+                          return ""
+                      }
+                      "swipe" -> {
+                          val x1 = obj.optDouble("x", 0.5).toFloat()
+                          val y1 = obj.optDouble("y", 0.72).toFloat()
+                          val x2 = obj.optDouble("x2", 0.5).toFloat()
+                          val y2 = obj.optDouble("y2", 0.25).toFloat()
+                          svc?.swipe(x1, y1, x2, y2)
+                          return ""
+                      }
+                      "scroll_down" -> { svc?.swipe(0.5f, 0.78f, 0.5f, 0.22f); return "" }
+                      "scroll_up" -> { svc?.swipe(0.5f, 0.28f, 0.5f, 0.80f); return "" }
+                      "type" -> { svc?.typeText(textArg.ifEmpty { target }); return "" }
+                      "press_enter" -> { svc?.pressEnter(); return "" }
+                      "go_home", "close_app" -> {
+                          if (svc != null) svc.pressHome()
+                          else startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                          return ""
+                      }
+                      "go_back" -> { svc?.pressBack(); return "" }
+                      "open_recents" -> { svc?.openRecents(); return "" }
+                      "wait" -> { return "" }
+                  }
+                  return ""
+              }
+
+              private fun tryDirectSearchIntent(goal: String): Boolean {
+                  val low = goal.lowercase()
+                  if ("youtube" in low && listOf("search", "find", "play", "watch", "look up").any { it in low }) {
+                      val q = goal.replace(Regex("\\b(search|find|play|watch|for|me|a|good|video|on|youtube|please|in|look up)\\b", RegexOption.IGNORE_CASE), " ").replace(Regex("\\s+"), " ").trim()
+                      val uri = Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q.ifEmpty { goal }))
+                      val yt = Intent(Intent.ACTION_VIEW, uri).setPackage("com.google.android.youtube").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      try { startActivity(yt) } catch (_: Exception) {
+                          startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                      }
+                      setStatus("Searching YouTube...")
+                      return true
+                  }
+                  if (listOf("google", "search", "look up", "find online").any { it in low }) {
+                      val q = goal
+                          .replace(Regex("\\b(search|google|for|on|in|please|look up)\\b", RegexOption.IGNORE_CASE), " ")
+                          .replace(Regex("\\s+"), " ").trim()
+                      startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q.ifEmpty { goal }))).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                      setStatus("Searching Google...")
+                      return true
+                  }
+                  return false
+              }
+
+              private data class ApiResult(val text: String, val error: String? = null)
 
               private fun callAiApi(
                   provider: String,
@@ -647,20 +1189,46 @@ jobs:
                   goal: String,
                   history: List<String>,
                   frameB64: String,
-                  customRules: String
-              ): String {
+                  nodesSummary: String,
+                  customRules: String,
+                  strictRetry: Boolean
+              ): ApiResult {
                   return try {
-                      val sys = "You are VeloDrop, an autonomous multi-step Android agent. You see the user's live screen. Complete the ENTIRE user goal step by step (e.g. search Google, wait for load, then tap the first link). Return ONLY JSON: {\"action\":\"search_google|search_youtube|open_app|tap|swipe|type|wait|go_home|go_back|close_app|done\",\"x\":0.5,\"y\":0.5,\"x2\":0.5,\"y2\":0.25,\"text\":\"\",\"target\":\"\",\"waitMs\":2000,\"reason\":\"short status\"}. Use waitMs:2200 after search_google/search_youtube/open_app so the page finishes loading before the next step. Previous steps: ${history.joinToString("; ")}. $customRules"
+                      val dm = resources.displayMetrics
+                      val strictNote = if (strictRetry) "CRITICAL: Output ONLY one raw JSON object. No markdown, no code fences." else ""
+                      val sys = """
+                          You are Velo, an intelligent all-purpose autonomous Android AI assistant.
+                          You SEE the live screen AND the accessibility element tree with exact normalized coordinates (0.0 to 1.0).
+                          CAPABILITIES — you can do EVERYTHING:
+                          1. Control Android: search_google, search_youtube, open_url, open_app, tap_text, tap, swipe, scroll_down, scroll_up, type, press_enter, wait, go_home, go_back, close_app, open_recents.
+                          2. Build complete websites: use action "build_website" with full self-contained HTML/CSS/JS in "html" and filename in "filename" (e.g. "portfolio.html"). VeloDrop saves it straight to Downloads and copies it to the clipboard.
+                          3. Write emails: use action "write_email" with optional recipient in "target", "subject", and complete polished body in "text". VeloDrop opens the user's email app pre-filled so they can review & send.
+                          4. Catch mistakes: inspect the live screen / text carefully for typos, code bugs, math errors, logic errors, or UI problems, and explain them clearly & concisely in "reason" with action "done" (and use "copy_text" if they want a corrected version copied).
+                          5. Answer any question, brainstorm, summarize, or chat naturally using action "done" with a concise voice-friendly answer in "reason".
+                          RULES:
+                          - NEVER output raw code snippets or markdown instead of executing an action. Always return ONE raw JSON object.
+                          - For "search who painted the mona lisa on google", return {"action":"search_google","target":"who painted the mona lisa","waitMs":2400,"reason":"Searching Google for who painted the Mona Lisa."}.
+                          - For multi-step tasks (search -> wait -> click link -> check result), perform ONE action per turn at your own pace using waitMs (1200–3500ms for page loads).
+                          - Prefer "tap_text" with exact visible text when clicking links, buttons, or videos.
+                          - JSON schema: {"action":"...","target":"","subject":"","text":"","html":"","filename":"","x":0.5,"y":0.5,"x2":0.5,"y2":0.25,"waitMs":2000,"reason":"short natural spoken reply"}.
+                          $strictNote
+                          Screen: ${dm.widthPixels}x${dm.heightPixels}.
+                          Actions already done: ${if (history.isEmpty()) "none" else history.takeLast(12).joinToString(" | ")}.
+                          $nodesSummary
+                          $customRules
+                      """.trimIndent()
+
                       val (endpoint, bodyStr, headers) = when (provider) {
                           "openai" -> {
                               val content = JSONArray().apply {
-                                  put(JSONObject().put("type", "text").put("text", "Goal: $goal"))
+                                  put(JSONObject().put("type", "text").put("text", "User goal: $goal"))
                                   if (frameB64.length > 100) {
                                       put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$frameB64")))
                                   }
                               }
                               val body = JSONObject()
                                   .put("model", model)
+                                  .put("response_format", JSONObject().put("type", "json_object"))
                                   .put("messages", JSONArray()
                                       .put(JSONObject().put("role", "system").put("content", sys))
                                       .put(JSONObject().put("role", "user").put("content", content)))
@@ -671,23 +1239,27 @@ jobs:
                                   if (frameB64.length > 100) {
                                       put(JSONObject().put("type", "image").put("source", JSONObject().put("type", "base64").put("media_type", "image/jpeg").put("data", frameB64)))
                                   }
-                                  put(JSONObject().put("type", "text").put("text", "Goal: $goal"))
+                                  put(JSONObject().put("type", "text").put("text", "User goal: $goal"))
                               }
                               val body = JSONObject()
                                   .put("model", model)
-                                  .put("max_tokens", 300)
+                                  .put("max_tokens", 4096)
                                   .put("system", sys)
                                   .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", content)))
                               Triple("https://api.anthropic.com/v1/messages", body.toString(), mapOf("x-api-key" to apiKey, "anthropic-version" to "2023-06-01"))
                           }
                           else -> {
                               val parts = JSONArray().apply {
-                                  put(JSONObject().put("text", "$sys\nGoal: $goal"))
+                                  put(JSONObject().put("text", "$sys\n\nUser goal: $goal"))
                                   if (frameB64.length > 100) {
                                       put(JSONObject().put("inline_data", JSONObject().put("mime_type", "image/jpeg").put("data", frameB64)))
                                   }
                               }
-                              val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+                              val body = JSONObject()
+                                  .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+                                  .put("generationConfig", JSONObject()
+                                      .put("responseMimeType", "application/json")
+                                      .put("temperature", 0.25))
                               Triple("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey", body.toString(), emptyMap())
                           }
                       }
@@ -695,7 +1267,7 @@ jobs:
                       val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                           requestMethod = "POST"
                           connectTimeout = 15000
-                          readTimeout = 25000
+                          readTimeout = 45000
                           doOutput = true
                           setRequestProperty("Content-Type", "application/json")
                           headers.forEach { (k, v) -> setRequestProperty(k, v) }
@@ -705,16 +1277,25 @@ jobs:
                       val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                       val resp = BufferedReader(InputStreamReader(stream)).readText()
                       conn.disconnect()
-                      if (code !in 200..299) return ""
+                      if (code !in 200..299) {
+                          val hint = when (code) {
+                              401, 403 -> "Invalid API key ($code) — update in API & MCP."
+                              404 -> "Model '$model' not found ($code) — pick another in API & MCP."
+                              429 -> "Rate limit hit (429) — wait a moment."
+                              else -> "API error (HTTP $code)."
+                          }
+                          return ApiResult("", hint)
+                      }
 
                       val root = JSONObject(resp)
-                      when (provider) {
+                      val outText = when (provider) {
                           "openai" -> root.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
                           "claude" -> root.getJSONArray("content").getJSONObject(0).getString("text")
                           else -> root.getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text")
                       }
+                      ApiResult(outText)
                   } catch (_: Exception) {
-                      ""
+                      ApiResult("", "Connection error — check internet & API key.")
                   }
               }
 
@@ -729,7 +1310,9 @@ jobs:
                       "spotify" to "com.spotify.music",
                       "gmail" to "com.google.android.gm",
                       "maps" to "com.google.android.apps.maps",
-                      "play store" to "com.android.vending"
+                      "play store" to "com.android.vending",
+                      "camera" to "com.android.camera2",
+                      "calculator" to "com.android.calculator"
                   )
                   if ("settings" in lower) {
                       startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -746,32 +1329,36 @@ jobs:
                   }
               }
 
-              private fun executeFallbackCommand(cmd: String) {
+              private fun executeFallbackCommand(cmd: String, speakReply: Boolean) {
+                  if (tryDirectSearchIntent(cmd)) {
+                      if (speakReply) speakOut("Searching now.")
+                      return
+                  }
                   val low = cmd.lowercase()
-                  if ("youtube" in low) {
-                      val q = cmd.replace(Regex("\\b(search|find|play|watch|for|me|a|good|video|on|youtube|please|in)\\b", RegexOption.IGNORE_CASE), " ").trim()
-                      val uri = Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q.ifEmpty { cmd }))
-                      val yt = Intent(Intent.ACTION_VIEW, uri).setPackage("com.google.android.youtube").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                      try { startActivity(yt) } catch (_: Exception) { startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-                      setStatus("Searched YouTube (add API key in VeloDrop for multi-step AI)")
-                  } else if ("search" in low || "google" in low) {
-                      val q = cmd.replace(Regex("^(open|search|google)\\s+", RegexOption.IGNORE_CASE), "")
-                      startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q))).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                      setStatus("Searched Google (add API key for auto-click)")
-                  } else if ("close" in low || "go home" in low) {
+                  if ("close" in low || "go home" in low) {
                       val svc = VeloDropAccessibilityService.instance
                       if (svc != null) svc.pressHome()
                       else startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                       setStatus("Went Home")
+                      if (speakReply) speakOut("Going home.")
                   } else {
                       openKnownApp(cmd)
-                      setStatus("Done (add API key in VeloDrop for multi-step AI)")
+                      val msg = "Add your API key in VeloDrop for full AI control."
+                      setStatus(msg)
+                      if (speakReply) speakOut(msg)
                   }
               }
 
               override fun onDestroy() {
                   super.onDestroy()
                   runningTask.set(false)
+                  wakeMode = false
+                  mainHandler.post {
+                      try { speechRecognizer?.destroy() } catch (_: Exception) {}
+                      speechRecognizer = null
+                      try { tts?.stop(); tts?.shutdown() } catch (_: Exception) {}
+                      tts = null
+                  }
                   bubbleView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
                   chatPanel?.let { if (isExpanded) try { windowManager.removeView(it) } catch (_: Exception) {} }
               }
@@ -805,6 +1392,8 @@ jobs:
           class MainActivity : AppCompatActivity() {
               private lateinit var projectionManager: MediaProjectionManager
               private lateinit var webView: WebView
+              private var tts: TextToSpeech? = null
+              private var ttsReady = false
 
               private val screenCaptureLauncher = registerForActivityResult(
                   ActivityResultContracts.StartActivityForResult()
@@ -855,6 +1444,28 @@ jobs:
                           .putString("model", model)
                           .putString("customInstructions", customInstructions)
                           .apply()
+                  }
+
+                  @JavascriptInterface
+                  fun speak(text: String) {
+                      runOnUiThread {
+                          if (ttsReady) {
+                              try { tts?.speak(text.take(450), TextToSpeech.QUEUE_FLUSH, null, "velo_main") } catch (_: Exception) {}
+                          }
+                      }
+                  }
+
+                  @JavascriptInterface
+                  fun startVoiceInput() {
+                      runOnUiThread {
+                          try {
+                              val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                  putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                                  putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to VeloDrop AI")
+                              }
+                              voiceLauncher.launch(intent)
+                          } catch (_: Exception) {}
+                      }
                   }
 
                   @JavascriptInterface
@@ -962,6 +1573,12 @@ jobs:
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  tts = TextToSpeech(this) { st ->
+                      if (st == TextToSpeech.SUCCESS) {
+                          tts?.language = Locale.US
+                          ttsReady = true
+                      }
+                  }
 
                   if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                       ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 101)
