@@ -25,10 +25,13 @@ jobs:
           MANIFEST=$(find . -maxdepth 6 -name "AndroidManifest.xml" | head -n 1)
           ANDROID_DIR=$(dirname "$(dirname "$(dirname "$(dirname "$MANIFEST")")")")
           echo "Using Android dir: $ANDROID_DIR"
-          mkdir -p "$ANDROID_DIR/app/src/main/assets" "$ANDROID_DIR/app/src/main/res/mipmap-xxxhdpi"
+          mkdir -p "$ANDROID_DIR/app/src/main/assets" "$ANDROID_DIR/app/src/main/res/mipmap-xxxhdpi" "$ANDROID_DIR/app/src/main/res/xml"
           cp index.html "$ANDROID_DIR/app/src/main/assets/velodrop.html"
           python3 -c "import base64,re; s=open('index.html').read(); m=re.search(r'data:image/png;base64,([A-Za-z0-9+/=]+)',s); open('$ANDROID_DIR/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png','wb').write(base64.b64decode(m.group(1)))"
           python3 -c "p='$ANDROID_DIR/app/src/main/AndroidManifest.xml'; s=open(p).read(); s=s.replace('<application','<application android:icon=\"@mipmap/ic_launcher\"',1) if 'android:icon' not in s else s; open(p,'w').write(s)"
+          if [ ! -f "$ANDROID_DIR/app/src/main/res/xml/accessibility_service_config.xml" ]; then
+            printf '<?xml version="1.0" encoding="utf-8"?>\n<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android" android:accessibilityEventTypes="typeAllMask" android:accessibilityFeedbackType="feedbackGeneric" android:canPerformGestures="true" android:canRetrieveWindowContent="true" android:notificationTimeout="100" />\n' > "$ANDROID_DIR/app/src/main/res/xml/accessibility_service_config.xml"
+          fi
           cd "$ANDROID_DIR"
           if [ ! -f gradle.properties ]; then
             printf 'android.useAndroidX=true\nandroid.enableJetifier=true\n' > gradle.properties
