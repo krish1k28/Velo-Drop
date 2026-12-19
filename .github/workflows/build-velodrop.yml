@@ -794,9 +794,9 @@ jobs:
                               putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                               putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                               putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                              putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MS, if (isWakePass) 3500L else 2400L)
-                              putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MS, if (isWakePass) 2500L else 1800L)
-                              putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MS, if (isWakePass) 2500L else 1200L)
+                              putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, if (isWakePass) 3500L else 2400L)
+                              putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, if (isWakePass) 2500L else 1800L)
+                              putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, if (isWakePass) 2500L else 1200L)
                           }
                           speechRecognizer?.startListening(intent)
                       } catch (_: Exception) {
