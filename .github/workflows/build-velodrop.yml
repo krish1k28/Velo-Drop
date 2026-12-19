@@ -54,7 +54,7 @@ jobs:
               q_xml = (
                   '    <queries>'
                   '<intent><action android:name="android.speech.RecognitionService" /></intent>'
-                  '<intent><action android:name="android.speech.action.RECOGNIZE_SPEECH" /></intent>'
+                  '<intent><action android:name="android.speech.action.RECOGNIZE_SPEECH" /></intent><intent><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent>'
                   '<package android:name="com.google.android.googlequicksearchbox" />'
                   '<package android:name="com.google.android.tts" />'
                   '</queries>\n    <application'
@@ -188,7 +188,7 @@ jobs:
                               bmp.copyPixelsFromBuffer(buffer)
                               val cropped = Bitmap.createBitmap(bmp, 0, 0, w, h)
                               val out = ByteArrayOutputStream()
-                              cropped.compress(Bitmap.CompressFormat.JPEG, 60, out)
+                              cropped.compress(Bitmap.CompressFormat.JPEG, 48, out)
                               latestFrameBase64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
                               bmp.recycle()
                               cropped.recycle()
@@ -321,9 +321,39 @@ jobs:
                   dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
               }
 
+              private fun getTargetAppRoot(): AccessibilityNodeInfo? {
+                  // NEVER target VeloDrop's own overlay bubble or prompt box!
+                  val myPkg = packageName
+                  val active = rootInActiveWindow
+                  if (active != null && active.packageName?.toString() != myPkg) {
+                      return active
+                  }
+                  try {
+                      val wins = windows
+                      if (wins != null) {
+                          for (w in wins) {
+                              if (w.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) {
+                                  val r = w.root ?: continue
+                                  val pkg = r.packageName?.toString() ?: ""
+                                  if (pkg.isNotEmpty() && pkg != myPkg) {
+                                      return r
+                                  }
+                              }
+                          }
+                      }
+                  } catch (_: Exception) {}
+                  return null
+              }
+
               private fun findEditableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
                   if (node == null) return null
+                  if (node.packageName?.toString() == packageName) return null
                   if (node.isEditable && node.isVisibleToUser) return node
+                  val desc = (node.contentDescription?.toString() ?: "").lowercase()
+                  val hint = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) (node.hintText?.toString() ?: "").lowercase() else ""
+                  if (node.isVisibleToUser && node.className?.toString()?.contains("EditText") == true && (node.isFocusable || "search" in desc || "search" in hint)) {
+                      return node
+                  }
                   for (i in 0 until node.childCount) {
                       val found = findEditableNode(node.getChild(i))
                       if (found != null) return found
@@ -333,8 +363,12 @@ jobs:
 
               fun typeText(text: String) {
                   try {
-                      val root = rootInActiveWindow ?: return
-                      val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findEditableNode(root) ?: return
+                      val root = getTargetAppRoot() ?: return
+                      val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                          ?.takeIf { it.packageName?.toString() != packageName }
+                          ?: findEditableNode(root)
+                          ?: return
+                      target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                       target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                       val args = Bundle().apply {
                           putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
@@ -345,8 +379,11 @@ jobs:
 
               fun pressEnter() {
                   try {
-                      val root = rootInActiveWindow ?: return
-                      val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findEditableNode(root) ?: return
+                      val root = getTargetAppRoot() ?: return
+                      val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                          ?.takeIf { it.packageName?.toString() != packageName }
+                          ?: findEditableNode(root)
+                          ?: return
                       if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
                           target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
                       }
@@ -356,23 +393,26 @@ jobs:
               fun tapElementByText(query: String): Boolean {
                   val q = query.trim().lowercase()
                   if (q.isEmpty()) return false
-                  val root = rootInActiveWindow ?: return false
+                  val root = getTargetAppRoot() ?: return false
                   val dm = resources.displayMetrics
-                  var bestNode: AccessibilityNodeInfo? = null
+                  var exactNode: AccessibilityNodeInfo? = null
+                  var partialNode: AccessibilityNodeInfo? = null
                   val rect = android.graphics.Rect()
                   fun walk(node: AccessibilityNodeInfo?) {
-                      if (node == null || bestNode != null) return
+                      if (node == null || exactNode != null) return
+                      if (node.packageName?.toString() == packageName) return
                       val t = (node.text?.toString() ?: "").trim()
                       val d = (node.contentDescription?.toString() ?: "").trim()
                       val label = if (t.isNotEmpty()) t else d
-                      if (node.isVisibleToUser && label.isNotEmpty() && label.lowercase().contains(q)) {
-                          bestNode = node
-                          return
+                      val low = label.lowercase()
+                      if (node.isVisibleToUser && label.isNotEmpty()) {
+                          if (low == q) { exactNode = node; return }
+                          if (partialNode == null && low.contains(q)) partialNode = node
                       }
                       for (i in 0 until node.childCount) walk(node.getChild(i))
                   }
                   walk(root)
-                  val found = bestNode ?: return false
+                  val found = exactNode ?: partialNode ?: return false
                   found.getBoundsInScreen(rect)
                   if (rect.width() > 0 && rect.height() > 0 && dm.widthPixels > 0 && dm.heightPixels > 0) {
                       tapAt(rect.exactCenterX() / dm.widthPixels, rect.exactCenterY() / dm.heightPixels)
@@ -387,16 +427,17 @@ jobs:
               }
 
               fun getScreenNodesSummary(): String {
-                  val root = rootInActiveWindow ?: return "Screen tree unavailable."
+                  val root = getTargetAppRoot() ?: return "Target app screen tree unavailable."
                   val dm = resources.displayMetrics
                   if (dm.widthPixels <= 0 || dm.heightPixels <= 0) return ""
                   val sb = StringBuilder()
-                  sb.append("Active app: ").append(root.packageName ?: "unknown").append("\n")
+                  sb.append("Active target app: ").append(root.packageName ?: "unknown").append("\n")
                   sb.append("Visible elements (normalized 0..1 coords):\n")
                   val rect = android.graphics.Rect()
                   var count = 0
                   fun walk(node: AccessibilityNodeInfo?) {
-                      if (node == null || count >= 55) return
+                      if (node == null || count >= 70) return
+                      if (node.packageName?.toString() == packageName) return
                       if (node.isVisibleToUser) {
                           val text = (node.text?.toString() ?: "").replace("\n", " ").trim()
                           val desc = (node.contentDescription?.toString() ?: "").replace("\n", " ").trim()
@@ -437,12 +478,14 @@ jobs:
           import android.app.Service
           import android.content.ClipData
           import android.content.ClipboardManager
+          import android.content.ComponentName
           import android.content.ContentValues
           import android.content.Context
           import android.content.Intent
           import android.graphics.Color
           import android.graphics.PixelFormat
           import android.graphics.drawable.GradientDrawable
+          import android.media.AudioManager
           import android.net.Uri
           import android.os.Build
           import android.os.Bundle
@@ -456,6 +499,7 @@ jobs:
           import android.speech.RecognizerIntent
           import android.speech.SpeechRecognizer
           import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
           import android.view.Gravity
           import android.view.MotionEvent
           import android.view.View
@@ -477,6 +521,7 @@ jobs:
 
           class VeloDropBubbleService : Service(), TextToSpeech.OnInitListener {
               private lateinit var windowManager: WindowManager
+              private var audioManager: AudioManager? = null
               private val mainHandler = Handler(Looper.getMainLooper())
               private var bubbleView: View? = null
               private var chatPanel: View? = null
@@ -490,6 +535,7 @@ jobs:
               private var isListening = false
               private var wakeMode = false
               private var isExpanded = false
+              private var systemMutedForWake = false
               private val runningTask = AtomicBoolean(false)
 
               override fun onBind(intent: Intent?): IBinder? = null
@@ -497,9 +543,22 @@ jobs:
               override fun onInit(status: Int) {
                   if (status == TextToSpeech.SUCCESS) {
                       tts?.language = Locale.US
-                      tts?.setSpeechRate(1.03f)
+                      tts?.setSpeechRate(1.12f)
                       ttsReady = true
                   }
+              }
+
+              private fun muteBeepStreams(mute: Boolean) {
+                  if (systemMutedForWake == mute) return
+                  try {
+                      val am = audioManager ?: return
+                      val flag = if (mute) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                          am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, flag, 0)
+                          am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, flag, 0)
+                      }
+                      systemMutedForWake = mute
+                  } catch (_: Exception) {}
               }
 
               private fun speakOut(text: String, onDone: (() -> Unit)? = null) {
@@ -509,6 +568,7 @@ jobs:
                       return
                   }
                   mainHandler.post {
+                      muteBeepStreams(false)
                       if (!ttsReady || tts == null) {
                           onDone?.invoke()
                           return@post
@@ -516,7 +576,7 @@ jobs:
                       try {
                           val uttId = "velo_${System.currentTimeMillis()}"
                           if (onDone != null) {
-                              tts?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+                              tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                                   override fun onStart(utteranceId: String?) {}
                                   override fun onDone(utteranceId: String?) {
                                       if (utteranceId == uttId) mainHandler.post { onDone() }
@@ -527,7 +587,7 @@ jobs:
                                   }
                               })
                           }
-                          tts?.speak(clean.take(450), TextToSpeech.QUEUE_FLUSH, null, uttId)
+                          tts?.speak(clean.take(400), TextToSpeech.QUEUE_FLUSH, null, uttId)
                       } catch (_: Exception) {
                           onDone?.invoke()
                       }
@@ -556,7 +616,6 @@ jobs:
 
               private fun setMicUi(active: Boolean) {
                   mainHandler.post {
-                      isListening = active
                       micButton?.text = if (active) "⏹" else "🎤"
                       micButton?.background = GradientDrawable().apply {
                           cornerRadius = dp(10).toFloat()
@@ -571,6 +630,7 @@ jobs:
                       wakeMode = active
                       wakeButton?.setTextColor(Color.parseColor(if (active) "#67E8F9" else "#94A3B8"))
                       wakeButton?.text = if (active) "Wake On" else "Wake"
+                      if (!active) muteBeepStreams(false)
                   }
               }
 
@@ -582,21 +642,26 @@ jobs:
 
               private fun handleSpokenText(rawText: String, fromWakeLoop: Boolean) {
                   val text = rawText.trim()
-                  if (text.isEmpty()) return
+                  if (text.isEmpty()) {
+                      if (fromWakeLoop && wakeMode) scheduleWakeRestart(900L)
+                      return
+                  }
                   val low = text.lowercase(Locale.US)
-                  val wakeRegex = Regex("^\\s*(hi|hey|hello|yo|ok|okay)\\s+(velo|vilo|velow|velo\\s*drop)[,!.\\s]*", RegexOption.IGNORE_CASE)
+                  val wakeRegex = Regex("^\\s*(hi|hey|hello|yo|ok|okay)\\s+(velo|vilo|velow|villa|velo\\s*drop)[,!.\\s]*", RegexOption.IGNORE_CASE)
                   val matchedWake = wakeRegex.containsMatchIn(low)
+
                   if (fromWakeLoop && !matchedWake) {
-                      scheduleWakeRestart(400L)
+                      scheduleWakeRestart(600L)
                       return
                   }
                   if (matchedWake) {
                       val remainder = text.replace(wakeRegex, "").trim()
+                      muteBeepStreams(false)
                       ensurePanelOpen()
                       if (remainder.isEmpty()) {
-                          setStatus("Hey! I'm listening — what do you need?")
-                          speakOut("Hey! I'm listening, what do you need?") {
-                              startBubbleVoice(false)
+                          setStatus("I am listening.")
+                          speakOut("I am listening.") {
+                              mainHandler.postDelayed({ startBubbleVoice(false) }, 120L)
                           }
                           return
                       } else {
@@ -617,64 +682,109 @@ jobs:
                   }, delayMs)
               }
 
+              private fun createSafeRecognizer(): SpeechRecognizer? {
+                  return try {
+                      if (SpeechRecognizer.isRecognitionAvailable(this)) {
+                          SpeechRecognizer.createSpeechRecognizer(this)
+                      } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
+                          SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+                      } else {
+                          val resolved = packageManager.queryIntentServices(Intent("android.speech.RecognitionService"), 0).firstOrNull()
+                          if (resolved != null) {
+                              SpeechRecognizer.createSpeechRecognizer(this, ComponentName(resolved.serviceInfo.packageName, resolved.serviceInfo.name))
+                          } else null
+                      }
+                  } catch (_: Exception) { null }
+              }
+
               private fun startBubbleVoice(isWakePass: Boolean) {
                   mainHandler.post {
                       stopSpeaking()
                       if (isListening && !isWakePass) {
                           try { speechRecognizer?.stopListening() } catch (_: Exception) {}
+                          isListening = false
                           setMicUi(false)
+                          return@post
+                      }
+                      if (isWakePass) {
+                          muteBeepStreams(true)
+                      } else {
+                          muteBeepStreams(false)
+                      }
+
+                      val recognizer = createSafeRecognizer()
+                      if (recognizer == null) {
+                          setStatus("Enable 'Speech Recognition & Synthesis from Google' in Play Store or Settings.")
+                          setWakeUi(false)
                           return@post
                       }
                       try {
                           speechRecognizer?.destroy()
-                          val recognizer = if (SpeechRecognizer.isRecognitionAvailable(this)) {
-                              SpeechRecognizer.createSpeechRecognizer(this)
-                          } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
-                              SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
-                          } else {
-                              val resolved = packageManager.queryIntentServices(Intent("android.speech.RecognitionService"), 0).firstOrNull()
-                              if (resolved != null) {
-                                  SpeechRecognizer.createSpeechRecognizer(this, android.content.ComponentName(resolved.serviceInfo.packageName, resolved.serviceInfo.name))
-                              } else {
-                                  setStatus("Enable 'Speech Recognition & Synthesis from Google' in Play Store or Settings.")
-                                  setWakeUi(false)
-                                  return@post
-                              }
-                          }
                           speechRecognizer = recognizer.apply {
                               setRecognitionListener(object : RecognitionListener {
                                   override fun onReadyForSpeech(params: Bundle?) {
-                                      setMicUi(true)
-                                      if (!isWakePass) setStatus("Listening...")
+                                      isListening = true
+                                      // Only animate/hold the mic button for active user commands, NOT silent wake loops
+                                      if (!isWakePass) {
+                                          setMicUi(true)
+                                          setStatus("Listening — go ahead...")
+                                      }
                                   }
                                   override fun onBeginningOfSpeech() {}
                                   override fun onRmsChanged(rmsdB: Float) {}
                                   override fun onBufferReceived(buffer: ByteArray?) {}
-                                  override fun onEndOfSpeech() { setMicUi(false) }
+                                  override fun onEndOfSpeech() {
+                                      isListening = false
+                                      if (!isWakePass) setMicUi(false)
+                                  }
                                   override fun onError(error: Int) {
-                                      setMicUi(false)
+                                      isListening = false
+                                      if (!isWakePass) setMicUi(false)
                                       if (isWakePass && wakeMode) {
-                                          val wait = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1400L else 600L
+                                          val wait = when (error) {
+                                              SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 1600L
+                                              SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 900L
+                                              else -> 1200L
+                                          }
                                           scheduleWakeRestart(wait)
                                           return
                                       }
                                       val msg = when (error) {
-                                          SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Allow Microphone permission for VeloDrop in Android Settings."
-                                          SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that — tap 🎤 and try again."
+                                          SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Allow Microphone permission in Android Settings."
+                                          SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that — tap 🎤 to try again."
                                           SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error during voice input."
-                                          else -> "Voice input stopped — tap 🎤 to retry."
+                                          else -> "Stopped listening — tap 🎤 to retry."
                                       }
                                       setStatus(msg)
                                   }
                                   override fun onResults(results: Bundle?) {
-                                      setMicUi(false)
+                                      isListening = false
+                                      if (!isWakePass) setMicUi(false)
                                       val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim() ?: ""
                                       handleSpokenText(spoken, isWakePass)
                                   }
                                   override fun onPartialResults(partialResults: Bundle?) {
-                                      if (!isWakePass) {
-                                          val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                                          if (!partial.isNullOrBlank()) inputField?.setText(partial)
+                                      val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
+                                      if (isWakePass) {
+                                          val wakeRegex = Regex("\\b(hi|hey|hello|yo|ok|okay)\\s+(velo|vilo|velow|villa|velo\\s*drop)\\b", RegexOption.IGNORE_CASE)
+                                          if (wakeRegex.containsMatchIn(partial)) {
+                                              val after = partial.substringAfterLast("velo", "").trim()
+                                              try { speechRecognizer?.cancel() } catch (_: Exception) {}
+                                              isListening = false
+                                              muteBeepStreams(false)
+                                              ensurePanelOpen()
+                                              if (after.length < 3) {
+                                                  setStatus("I am listening.")
+                                                  speakOut("I am listening.") {
+                                                      mainHandler.postDelayed({ startBubbleVoice(false) }, 120L)
+                                                  }
+                                              } else {
+                                                  inputField?.setText("")
+                                                  runAutonomousAgent(after, true)
+                                              }
+                                          }
+                                      } else {
+                                          inputField?.setText(partial)
                                       }
                                   }
                                   override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -682,13 +792,21 @@ jobs:
                           }
                           val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                               putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                              putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, !isWakePass)
+                              putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                               putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                              putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MS, if (isWakePass) 3500L else 2400L)
+                              putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MS, if (isWakePass) 2500L else 1800L)
+                              putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MS, if (isWakePass) 2500L else 1200L)
                           }
                           speechRecognizer?.startListening(intent)
                       } catch (_: Exception) {
-                          setMicUi(false)
-                          if (!isWakePass) setStatus("Check Microphone permission in Android Settings.")
+                          isListening = false
+                          if (!isWakePass) {
+                              setMicUi(false)
+                              setStatus("Check Microphone permission in Android Settings.")
+                          } else {
+                              scheduleWakeRestart(1200L)
+                          }
                       }
                   }
               }
@@ -696,6 +814,7 @@ jobs:
               override fun onCreate() {
                   super.onCreate()
                   windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+                  audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
                   tts = TextToSpeech(this, this)
 
                   val bubble = TextView(this).apply {
@@ -738,7 +857,7 @@ jobs:
                   inputField = input
 
                   val statusText = TextView(this).apply {
-                      text = "Ready — tap Wake to enable \"Hi Velo\""
+                      text = "Ready — tap Wake to listen for \"Hi Velo\""
                       setTextColor(Color.parseColor("#CBD5E1"))
                       textSize = 12f
                       setPadding(dp(4), dp(4), dp(4), dp(8))
@@ -762,11 +881,12 @@ jobs:
                           setOnClickListener {
                               if (wakeMode) {
                                   setWakeUi(false)
-                                  try { speechRecognizer?.stopListening() } catch (_: Exception) {}
+                                  try { speechRecognizer?.cancel() } catch (_: Exception) {}
+                                  isListening = false
                                   setStatus("Wake word off.")
                               } else {
                                   setWakeUi(true)
-                                  setStatus("Listening for \"Hi Velo\"...")
+                                  setStatus("Listening silently for \"Hi Velo\"...")
                                   startBubbleVoice(true)
                               }
                           }
@@ -912,6 +1032,7 @@ jobs:
                               setOnClickListener {
                                   runningTask.set(false)
                                   wakeMode = false
+                                  muteBeepStreams(false)
                                   stopSpeaking()
                                   stopSelf()
                               }
@@ -951,6 +1072,15 @@ jobs:
                   }
 
                   windowManager.addView(bubbleView, bubbleParams)
+              }
+
+              private fun hidePanelForAction() {
+                  mainHandler.post {
+                      if (isExpanded) {
+                          try { windowManager.removeView(chatPanel) } catch (_: Exception) {}
+                          isExpanded = false
+                      }
+                  }
               }
 
               private fun togglePanel() {
@@ -1015,6 +1145,119 @@ jobs:
                   }
               }
 
+              private fun getInstalledAppsList(): List<Pair<String, String>> {
+                  return try {
+                      val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                      val resolved = packageManager.queryIntentActivities(intent, 0)
+                      resolved.map { ri ->
+                          val label = ri.loadLabel(packageManager)?.toString()?.trim() ?: ri.activityInfo.packageName
+                          label to ri.activityInfo.packageName
+                      }.distinctBy { it.second }
+                  } catch (_: Exception) { emptyList() }
+              }
+
+              private fun findInstalledApp(query: String): Pair<String, String>? {
+                  val q = query.lowercase(Locale.US).trim()
+                  if (q.isEmpty()) return null
+                  val apps = getInstalledAppsList()
+                  apps.firstOrNull { it.first.lowercase(Locale.US) == q }?.let { return it }
+                  apps.firstOrNull { q in it.first.lowercase(Locale.US) || it.first.lowercase(Locale.US) in q }?.let { return it }
+                  val aliases = mapOf(
+                      "roblox" to "com.roblox.client",
+                      "minecraft" to "com.mojang.minecraftpe",
+                      "free fire" to "com.dts.freefireth",
+                      "bgmi" to "com.pubg.imobile",
+                      "pubg" to "com.tencent.ig",
+                      "youtube" to "com.google.android.youtube",
+                      "twitch" to "tv.twitch.android.app",
+                      "prism" to "com.prism.live",
+                      "streamlabs" to "com.streamlabs",
+                      "mobizen" to "com.rsupport.mvagent",
+                      "discord" to "com.discord",
+                      "chrome" to "com.android.chrome",
+                      "whatsapp" to "com.whatsapp",
+                      "instagram" to "com.instagram.android",
+                      "spotify" to "com.spotify.music",
+                      "gmail" to "com.google.android.gm"
+                  )
+                  for ((k, pkg) in aliases) {
+                      if (k in q) {
+                          packageManager.getLaunchIntentForPackage(pkg)?.let { return k to pkg }
+                      }
+                  }
+                  return null
+              }
+
+              private fun openKnownApp(nameOrCmd: String): Boolean {
+                  val lower = nameOrCmd.lowercase(Locale.US)
+                  if ("settings" in lower) {
+                      startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                      return true
+                  }
+                  val found = findInstalledApp(nameOrCmd)
+                  if (found != null) {
+                      packageManager.getLaunchIntentForPackage(found.second)?.let {
+                          it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          startActivity(it)
+                          return true
+                      }
+                  }
+                  return false
+              }
+
+              private fun tryInstantFastPath(goal: String, speakReply: Boolean): Boolean {
+                  val low = goal.lowercase(Locale.US).trim()
+                  // Instant Home / Back
+                  if (low in listOf("go home", "home", "close app", "close this app", "exit app")) {
+                      val svc = VeloDropAccessibilityService.instance
+                      if (svc != null) svc.pressHome()
+                      else startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                      setStatus("Done.")
+                      if (speakReply) speakOut("Going home.")
+                      return true
+                  }
+                  if (low in listOf("go back", "back")) {
+                      VeloDropAccessibilityService.instance?.pressBack()
+                      setStatus("Went back.")
+                      return true
+                  }
+                  // Instant YouTube / Google search ONLY (if no follow-up "and click/open first link" step)
+                  val hasFollowUp = Regex("\\b(and then|then|and open|and click|and tap|first link|first video|play it)\\b").containsMatchIn(low)
+                  if (!hasFollowUp && "youtube" in low && listOf("search", "find", "look up").any { it in low }) {
+                      val q = goal.replace(Regex("\\b(search|find|look up|for|me|on|in|youtube|please)\\b", RegexOption.IGNORE_CASE), " ").replace(Regex("\\s+"), " ").trim()
+                      val uri = Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q.ifEmpty { goal }))
+                      val yt = Intent(Intent.ACTION_VIEW, uri).setPackage("com.google.android.youtube").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      try { startActivity(yt) } catch (_: Exception) {
+                          startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                      }
+                      setStatus("Searching YouTube for $q")
+                      if (speakReply) speakOut("Searching YouTube.")
+                      return true
+                  }
+                  if (!hasFollowUp && (low.startsWith("search ") || low.startsWith("google ")) && !low.contains("website") && !low.contains("email")) {
+                      val q = goal.replace(Regex("^(search|google|look up)\\s+(for\\s+)?", RegexOption.IGNORE_CASE), "").replace(Regex("\\s+(on|in)\\s+google$", RegexOption.IGNORE_CASE), "").trim()
+                      if (q.isNotEmpty()) {
+                          startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q))).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                          setStatus("Searching Google for $q")
+                          if (speakReply) speakOut("Searching Google.")
+                          return true
+                      }
+                  }
+                  // Instant "I wanna play <game>" or "open <app>"
+                  val playMatch = Regex("^(?:i\\s+(?:want\\s+to|wanna)\\s+play|open|launch|start)\\s+(.+)$", RegexOption.IGNORE_CASE).find(goal)
+                  if (playMatch != null && !hasFollowUp && !low.contains("stream")) {
+                      val appName = playMatch.groupValues[1].replace(Regex("\\b(game|app|please|now)\\b", RegexOption.IGNORE_CASE), "").trim()
+                      val found = findInstalledApp(appName)
+                      if (found != null) {
+                          openKnownApp(found.first)
+                          setStatus("Opened ${found.first}.")
+                          if (speakReply) speakOut("Opening ${found.first}.")
+                          return true
+                      }
+                  }
+                  return false
+              }
+
               private fun extractActionJson(raw: String): JSONObject? {
                   val cleaned = raw
                       .replace(Regex("^```(?:json)?\\s*", RegexOption.IGNORE_CASE), "")
@@ -1034,7 +1277,7 @@ jobs:
                               val candidate = cleaned.substring(start, i + 1)
                               try {
                                   val obj = JSONObject(candidate)
-                                  if (obj.has("action")) return obj
+                                  if (obj.has("action") || obj.has("actions")) return obj
                               } catch (_: Exception) {}
                               start = -1
                           }
@@ -1045,15 +1288,22 @@ jobs:
 
               private fun runAutonomousAgent(goal: String, speakReply: Boolean) {
                   runningTask.set(false)
-                  try { Thread.sleep(60) } catch (_: Exception) {}
+                  try { Thread.sleep(30) } catch (_: Exception) {}
                   runningTask.set(true)
-                  setStatus("Thinking...")
 
                   Thread {
+                      // 1. Sub-second instant local fast-path (0.1–0.3s, zero network wait!)
+                      if (tryInstantFastPath(goal, speakReply)) {
+                          runningTask.set(false)
+                          if (wakeMode) scheduleWakeRestart(1200L)
+                          return@Thread
+                      }
+
                       val prefs = getSharedPreferences("velodrop_prefs", Context.MODE_PRIVATE)
                       val provider = prefs.getString("provider", "gemini") ?: "gemini"
                       val apiKey = prefs.getString("apiKey", "") ?: ""
                       val model = prefs.getString("model", "gemini-4-hydrogen") ?: "gemini-4-hydrogen"
+                      val endpoint = prefs.getString("endpoint", "") ?: ""
                       val customRules = prefs.getString("customInstructions", "") ?: ""
 
                       if (apiKey.isBlank()) {
@@ -1063,14 +1313,21 @@ jobs:
                           return@Thread
                       }
 
+                      setStatus("Working...")
                       val history = mutableListOf<String>()
+                      val installedSample = getInstalledAppsList().take(40).joinToString(", ") { it.first }
                       var lastSignature = ""
                       var repeatCount = 0
 
                       while (runningTask.get()) {
+                          if (isExpanded) {
+                              hidePanelForAction()
+                              Thread.sleep(180L)
+                          }
                           val frame = VeloDropScreenService.latestFrameBase64
                           val nodesSummary = VeloDropAccessibilityService.instance?.getScreenNodesSummary() ?: ""
-                          val result = callAiApi(provider, apiKey, model, goal, history, frame, nodesSummary, customRules, false)
+                          val isWebsiteAsk = Regex("\\b(website|web page|html|landing page|portfolio)\\b", RegexOption.IGNORE_CASE).containsMatchIn(goal)
+                          val result = callAiApi(provider, apiKey, model, endpoint, goal, history, frame, nodesSummary, installedSample, customRules, isWebsiteAsk, false)
 
                           if (result.error != null) {
                               setStatus(result.error)
@@ -1080,27 +1337,59 @@ jobs:
 
                           var obj = extractActionJson(result.text)
                           if (obj == null) {
-                              val retry = callAiApi(provider, apiKey, model, goal, history, frame, nodesSummary, customRules, true)
+                              val retry = callAiApi(provider, apiKey, model, endpoint, goal, history, frame, nodesSummary, installedSample, customRules, isWebsiteAsk, true)
                               if (retry.error == null) obj = extractActionJson(retry.text)
                           }
 
                           if (obj == null) {
                               if (history.isEmpty() && tryDirectSearchIntent(goal)) {
-                                  history.add("Opened search for: $goal")
-                                  Thread.sleep(2200L)
+                                  history.add("Opened search")
+                                  Thread.sleep(1300L)
                                   continue
                               }
-                              val msg = "Couldn't complete that — try phrasing it a bit differently."
+                              val msg = "Couldn't complete that — try phrasing it differently."
                               setStatus(msg)
                               if (speakReply) speakOut(msg)
                               break
+                          }
+
+                          // Support multi-action batches for instant back-to-back execution
+                          val batch = obj.optJSONArray("actions")
+                          if (batch != null && batch.length() > 0) {
+                              val summary = obj.optString("reason", "").trim()
+                              if (summary.isNotEmpty()) setStatus(summary)
+                              var hitDone = false
+                              for (i in 0 until batch.length()) {
+                                  if (!runningTask.get()) break
+                                  val stepObj = batch.optJSONObject(i) ?: continue
+                                  val act = stepObj.optString("action", "done").lowercase().trim()
+                                  val tgt = stepObj.optString("target", "")
+                                  val txt = stepObj.optString("text", "")
+                                  val wMs = stepObj.optLong("waitMs", 650L).coerceIn(200L, 4500L)
+                                  if (act == "done" || act == "chat") {
+                                      val doneMsg = stepObj.optString("reason", summary.ifEmpty { "Done." })
+                                      setStatus(doneMsg)
+                                      if (speakReply) speakOut(doneMsg)
+                                      hitDone = true
+                                      break
+                                  }
+                                  val out = performAction(act, stepObj, tgt, txt, goal)
+                                  if (out.isNotEmpty()) setStatus(out)
+                                  history.add("$act(${tgt.ifEmpty { txt }.take(30)})")
+                                  sleepChunked(wMs)
+                              }
+                              if (hitDone || obj.optBoolean("complete", false)) {
+                                  if (!hitDone && speakReply && summary.isNotEmpty()) speakOut(summary)
+                                  break
+                              }
+                              continue
                           }
 
                           val action = obj.optString("action", "done").lowercase().trim()
                           val target = obj.optString("target", "")
                           val textArg = obj.optString("text", "")
                           val reason = obj.optString("reason", "").trim()
-                          val waitMs = obj.optLong("waitMs", 1500L).coerceIn(250L, 6000L)
+                          val waitMs = obj.optLong("waitMs", if (action in setOf("search_google", "search_youtube", "open_url", "open_app")) 1200L else 650L).coerceIn(200L, 4500L)
 
                           val sig = "$action|$target|$textArg|${obj.optDouble("x", 0.5)}|${obj.optDouble("y", 0.5)}"
                           if (sig == lastSignature && action != "wait") {
@@ -1122,6 +1411,7 @@ jobs:
 
                           if (action == "done" || action == "chat") {
                               val finalMsg = reason.ifEmpty { "Done." }
+                              ensurePanelOpen()
                               setStatus(finalMsg)
                               if (speakReply) speakOut(finalMsg)
                               break
@@ -1135,23 +1425,26 @@ jobs:
                                       speakOut(outcome)
                                   }
                               }
-                              history.add("$action(${target.ifEmpty { textArg }.take(40)}) -> ${outcome.ifEmpty { reason }.take(60)}")
+                              history.add("$action(${target.ifEmpty { textArg }.take(40)}) -> ${outcome.ifEmpty { reason }.take(50)}")
                           } catch (_: Exception) {
                               history.add("$action failed")
                           }
 
                           if (action in setOf("build_website", "write_email")) break
-
-                          val sleepChunk = 200L
-                          var slept = 0L
-                          while (slept < waitMs && runningTask.get()) {
-                              Thread.sleep(sleepChunk)
-                              slept += sleepChunk
-                          }
+                          sleepChunked(waitMs)
                       }
                       runningTask.set(false)
-                      if (wakeMode) scheduleWakeRestart(1000L)
+                      if (wakeMode) scheduleWakeRestart(1200L)
                   }.start()
+              }
+
+              private fun sleepChunked(ms: Long) {
+                  var slept = 0L
+                  while (slept < ms && runningTask.get()) {
+                      val chunk = minOf(150L, ms - slept)
+                      Thread.sleep(chunk)
+                      slept += chunk
+                  }
               }
 
               private fun performAction(action: String, obj: JSONObject, target: String, textArg: String, goal: String): String {
@@ -1159,8 +1452,7 @@ jobs:
                   when (action) {
                       "search_google" -> {
                           val q = target.ifEmpty { textArg.ifEmpty { goal } }
-                          val uri = Uri.parse("https://www.google.com/search?q=" + Uri.encode(q))
-                          startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                          startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q))).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                           return "Searching Google..."
                       }
                       "search_youtube" -> {
@@ -1185,8 +1477,7 @@ jobs:
                           val fileName = obj.optString("filename", "velodrop-site-${System.currentTimeMillis() / 1000}.html")
                           if (html.isNotBlank()) {
                               copyToClipboard("Website HTML", html)
-                              val msg = saveWebsiteFile(fileName, html)
-                              return "$msg (and copied to clipboard)"
+                              return saveWebsiteFile(fileName, html)
                           }
                           return "Website code was empty."
                       }
@@ -1203,7 +1494,7 @@ jobs:
                           }
                           return try {
                               startActivity(mailIntent)
-                              "Opened email draft for review (copied too)."
+                              "Opened email draft (copied too)."
                           } catch (_: Exception) {
                               "Copied email draft to clipboard."
                           }
@@ -1212,8 +1503,13 @@ jobs:
                           copyToClipboard("VeloDrop", textArg.ifEmpty { target })
                           return "Copied to clipboard."
                       }
-                      "open_app" -> { openKnownApp(target.ifEmpty { goal }); return "" }
+                      "open_app" -> {
+                          val ok = openKnownApp(target.ifEmpty { goal })
+                          return if (ok) "Opened $target." else "App '$target' not installed."
+                      }
                       "tap_text" -> {
+                          hidePanelForAction()
+                          Thread.sleep(120L)
                           val tapped = svc?.tapElementByText(target.ifEmpty { textArg }) ?: false
                           if (!tapped && obj.has("x") && obj.has("y")) {
                               svc?.tapAt(obj.optDouble("x", 0.5).toFloat(), obj.optDouble("y", 0.5).toFloat())
@@ -1221,22 +1517,23 @@ jobs:
                           return ""
                       }
                       "tap" -> {
-                          val x = obj.optDouble("x", 0.5).toFloat()
-                          val y = obj.optDouble("y", 0.5).toFloat()
-                          svc?.tapAt(x, y)
+                          hidePanelForAction()
+                          Thread.sleep(120L)
+                          svc?.tapAt(obj.optDouble("x", 0.5).toFloat(), obj.optDouble("y", 0.5).toFloat())
                           return ""
                       }
                       "swipe" -> {
-                          val x1 = obj.optDouble("x", 0.5).toFloat()
-                          val y1 = obj.optDouble("y", 0.72).toFloat()
-                          val x2 = obj.optDouble("x2", 0.5).toFloat()
-                          val y2 = obj.optDouble("y2", 0.25).toFloat()
-                          svc?.swipe(x1, y1, x2, y2)
+                          svc?.swipe(obj.optDouble("x", 0.5).toFloat(), obj.optDouble("y", 0.72).toFloat(), obj.optDouble("x2", 0.5).toFloat(), obj.optDouble("y2", 0.25).toFloat())
                           return ""
                       }
                       "scroll_down" -> { svc?.swipe(0.5f, 0.78f, 0.5f, 0.22f); return "" }
                       "scroll_up" -> { svc?.swipe(0.5f, 0.28f, 0.5f, 0.80f); return "" }
-                      "type" -> { svc?.typeText(textArg.ifEmpty { target }); return "" }
+                      "type" -> {
+                          hidePanelForAction()
+                          Thread.sleep(180L)
+                          svc?.typeText(textArg.ifEmpty { target })
+                          return ""
+                      }
                       "press_enter" -> { svc?.pressEnter(); return "" }
                       "go_home", "close_app" -> {
                           if (svc != null) svc.pressHome()
@@ -1251,7 +1548,7 @@ jobs:
               }
 
               private fun tryDirectSearchIntent(goal: String): Boolean {
-                  val low = goal.lowercase()
+                  val low = goal.lowercase(Locale.US)
                   if ("youtube" in low && listOf("search", "find", "play", "watch", "look up").any { it in low }) {
                       val q = goal.replace(Regex("\\b(search|find|play|watch|for|me|a|good|video|on|youtube|please|in|look up)\\b", RegexOption.IGNORE_CASE), " ").replace(Regex("\\s+"), " ").trim()
                       val uri = Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(q.ifEmpty { goal }))
@@ -1263,9 +1560,7 @@ jobs:
                       return true
                   }
                   if (listOf("google", "search", "look up", "find online").any { it in low }) {
-                      val q = goal
-                          .replace(Regex("\\b(search|google|for|on|in|please|look up)\\b", RegexOption.IGNORE_CASE), " ")
-                          .replace(Regex("\\s+"), " ").trim()
+                      val q = goal.replace(Regex("\\b(search|google|for|on|in|please|look up)\\b", RegexOption.IGNORE_CASE), " ").replace(Regex("\\s+"), " ").trim()
                       startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q.ifEmpty { goal }))).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                       setStatus("Searching Google...")
                       return true
@@ -1279,72 +1574,89 @@ jobs:
                   provider: String,
                   apiKey: String,
                   model: String,
+                  customEndpoint: String,
                   goal: String,
                   history: List<String>,
                   frameB64: String,
                   nodesSummary: String,
+                  installedApps: String,
                   customRules: String,
+                  isWebsiteAsk: Boolean,
                   strictRetry: Boolean
               ): ApiResult {
                   return try {
                       val dm = resources.displayMetrics
                       val strictNote = if (strictRetry) "CRITICAL: Output ONLY one raw JSON object. No markdown, no code fences." else ""
                       val sys = """
-                          You are Velo, an intelligent all-purpose autonomous Android AI assistant.
-                          You SEE the live screen AND the accessibility element tree with exact normalized coordinates (0.0 to 1.0).
-                          CAPABILITIES — you can do EVERYTHING:
-                          1. Control Android: search_google, search_youtube, open_url, open_app, tap_text, tap, swipe, scroll_down, scroll_up, type, press_enter, wait, go_home, go_back, close_app, open_recents.
-                          2. Build complete websites: use action "build_website" with full self-contained HTML/CSS/JS in "html" and filename in "filename" (e.g. "portfolio.html"). VeloDrop saves it straight to Downloads and copies it to the clipboard.
-                          3. Write emails: use action "write_email" with optional recipient in "target", "subject", and complete polished body in "text". VeloDrop opens the user's email app pre-filled so they can review & send.
-                          4. Catch mistakes: inspect the live screen / text carefully for typos, code bugs, math errors, logic errors, or UI problems, and explain them clearly & concisely in "reason" with action "done" (and use "copy_text" if they want a corrected version copied).
-                          5. Answer any question, brainstorm, summarize, or chat naturally using action "done" with a concise voice-friendly answer in "reason".
+                          You are Velo, a fast, intelligent autonomous Android AI.
+                          You SEE the live screen AND the UI element tree with exact normalized coordinates (0.0 to 1.0).
+                          Installed apps on this device: $installedApps.
+                          CAPABILITIES:
+                          - Control Android: search_google, search_youtube, open_url, open_app (ANY installed app/game), tap_text, tap, swipe, scroll_down, scroll_up, type, press_enter, wait, go_home, go_back, close_app, open_recents.
+                          - Streaming/gaming: if the user says "I wanna stream X" or "I wanna play X", open the game AND streaming app (e.g. Twitch, Prism Live, Streamlabs, Mobizen, YouTube) using an "actions" array so both launch cleanly, then guide/tap to select the game window!
+                          - Build websites: action "build_website" with full HTML/CSS/JS in "html" and "filename".
+                          - Write emails: action "write_email" with "target", "subject", and "text".
+                          - Catch mistakes / answer questions: action "done" with a short, crisp spoken reply in "reason".
                           RULES:
-                          - NEVER output raw code snippets or markdown instead of executing an action. Always return ONE raw JSON object.
-                          - For "search who painted the mona lisa on google", return {"action":"search_google","target":"who painted the mona lisa","waitMs":2400,"reason":"Searching Google for who painted the Mona Lisa."}.
-                          - For multi-step tasks (search -> wait -> click link -> check result), perform ONE action per turn at your own pace using waitMs (1200–3500ms for page loads).
-                          - Prefer "tap_text" with exact visible text when clicking links, buttons, or videos.
-                          - JSON schema: {"action":"...","target":"","subject":"","text":"","html":"","filename":"","x":0.5,"y":0.5,"x2":0.5,"y2":0.25,"waitMs":2000,"reason":"short natural spoken reply"}.
+                          - NEVER output raw code or tutorials. Always return ONE raw JSON object (either single {"action":"...",...} or fast batch {"actions":[{"action":"...","target":"...","waitMs":900}],"complete":false,"reason":"..."}).
+                          - Keep reason short & natural (1 sentence).
                           $strictNote
-                          Screen: ${dm.widthPixels}x${dm.heightPixels}.
-                          Actions already done: ${if (history.isEmpty()) "none" else history.takeLast(12).joinToString(" | ")}.
+                          Screen: ${dm.widthPixels}x${dm.heightPixels}. Done: ${history.takeLast(8).joinToString(" | ")}.
                           $nodesSummary
                           $customRules
                       """.trimIndent()
 
-                      val (endpoint, bodyStr, headers) = when (provider) {
-                          "openai" -> {
+                      val maxTok = if (isWebsiteAsk) 4096 else 500
+                      val isOpenAiCompat = provider == "openai" || provider == "openrouter" || provider == "custom"
+
+                      val (endpoint, bodyStr, headers) = when {
+                          isOpenAiCompat -> {
+                              val targetUrl = when {
+                                  provider == "openrouter" -> customEndpoint.ifBlank { "https://openrouter.ai/api/v1/chat/completions" }
+                                  provider == "custom" -> customEndpoint.ifBlank { "https://openrouter.ai/api/v1/chat/completions" }
+                                  else -> "https://api.openai.com/v1/chat/completions"
+                              }
                               val content = JSONArray().apply {
-                                  put(JSONObject().put("type", "text").put("text", "User goal: $goal"))
-                                  if (frameB64.length > 100) {
+                                  put(JSONObject().put("type", "text").put("text", "Goal: $goal"))
+                                  if (frameB64.length > 100 && !isWebsiteAsk) {
                                       put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$frameB64")))
                                   }
                               }
                               val body = JSONObject()
                                   .put("model", model)
-                                  .put("response_format", JSONObject().put("type", "json_object"))
+                                  .put("max_tokens", maxTok)
+                                  .put("temperature", 0.2)
                                   .put("messages", JSONArray()
                                       .put(JSONObject().put("role", "system").put("content", sys))
                                       .put(JSONObject().put("role", "user").put("content", content)))
-                              Triple("https://api.openai.com/v1/chat/completions", body.toString(), mapOf("Authorization" to "Bearer $apiKey"))
+                              if (provider == "openai") {
+                                  body.put("response_format", JSONObject().put("type", "json_object"))
+                              }
+                              val hdrs = mutableMapOf("Authorization" to "Bearer $apiKey")
+                              if (provider == "openrouter" || targetUrl.contains("openrouter.ai")) {
+                                  hdrs["HTTP-Referer"] = "https://krish1k28.github.io/Velo-Drop/"
+                                  hdrs["X-Title"] = "VeloDrop"
+                              }
+                              Triple(targetUrl, body.toString(), hdrs)
                           }
-                          "claude" -> {
+                          provider == "claude" -> {
                               val content = JSONArray().apply {
-                                  if (frameB64.length > 100) {
+                                  if (frameB64.length > 100 && !isWebsiteAsk) {
                                       put(JSONObject().put("type", "image").put("source", JSONObject().put("type", "base64").put("media_type", "image/jpeg").put("data", frameB64)))
                                   }
-                                  put(JSONObject().put("type", "text").put("text", "User goal: $goal"))
+                                  put(JSONObject().put("type", "text").put("text", "Goal: $goal"))
                               }
                               val body = JSONObject()
                                   .put("model", model)
-                                  .put("max_tokens", 4096)
+                                  .put("max_tokens", maxTok)
                                   .put("system", sys)
                                   .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", content)))
                               Triple("https://api.anthropic.com/v1/messages", body.toString(), mapOf("x-api-key" to apiKey, "anthropic-version" to "2023-06-01"))
                           }
                           else -> {
                               val parts = JSONArray().apply {
-                                  put(JSONObject().put("text", "$sys\n\nUser goal: $goal"))
-                                  if (frameB64.length > 100) {
+                                  put(JSONObject().put("text", "$sys\n\nGoal: $goal"))
+                                  if (frameB64.length > 100 && !isWebsiteAsk) {
                                       put(JSONObject().put("inline_data", JSONObject().put("mime_type", "image/jpeg").put("data", frameB64)))
                                   }
                               }
@@ -1352,15 +1664,16 @@ jobs:
                                   .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
                                   .put("generationConfig", JSONObject()
                                       .put("responseMimeType", "application/json")
-                                      .put("temperature", 0.25))
+                                      .put("temperature", 0.2)
+                                      .put("maxOutputTokens", maxTok))
                               Triple("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey", body.toString(), emptyMap())
                           }
                       }
 
                       val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                           requestMethod = "POST"
-                          connectTimeout = 15000
-                          readTimeout = 45000
+                          connectTimeout = 10000
+                          readTimeout = if (isWebsiteAsk) 45000 else 20000
                           doOutput = true
                           setRequestProperty("Content-Type", "application/json")
                           headers.forEach { (k, v) -> setRequestProperty(k, v) }
@@ -1373,7 +1686,7 @@ jobs:
                       if (code !in 200..299) {
                           val hint = when (code) {
                               401, 403 -> "Invalid API key ($code) — update in API & MCP."
-                              404 -> "Model '$model' not found ($code) — pick another in API & MCP."
+                              404 -> "Model '$model' not found ($code) — pick another."
                               429 -> "Rate limit hit (429) — wait a moment."
                               else -> "API error (HTTP $code)."
                           }
@@ -1381,9 +1694,9 @@ jobs:
                       }
 
                       val root = JSONObject(resp)
-                      val outText = when (provider) {
-                          "openai" -> root.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
-                          "claude" -> root.getJSONArray("content").getJSONObject(0).getString("text")
+                      val outText = when {
+                          isOpenAiCompat -> root.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
+                          provider == "claude" -> root.getJSONArray("content").getJSONObject(0).getString("text")
                           else -> root.getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text")
                       }
                       ApiResult(outText)
@@ -1392,50 +1705,15 @@ jobs:
                   }
               }
 
-              private fun openKnownApp(nameOrCmd: String) {
-                  val lower = nameOrCmd.lowercase()
-                  val known = mapOf(
-                      "youtube" to "com.google.android.youtube",
-                      "roblox" to "com.roblox.client",
-                      "chrome" to "com.android.chrome",
-                      "whatsapp" to "com.whatsapp",
-                      "instagram" to "com.instagram.android",
-                      "spotify" to "com.spotify.music",
-                      "gmail" to "com.google.android.gm",
-                      "maps" to "com.google.android.apps.maps",
-                      "play store" to "com.android.vending",
-                      "camera" to "com.android.camera2",
-                      "calculator" to "com.android.calculator"
-                  )
-                  if ("settings" in lower) {
-                      startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                      return
-                  }
-                  for ((k, pkg) in known) {
-                      if (k in lower) {
-                          packageManager.getLaunchIntentForPackage(pkg)?.let {
-                              it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                              startActivity(it)
-                          }
-                          return
-                      }
-                  }
-              }
-
               private fun executeFallbackCommand(cmd: String, speakReply: Boolean) {
                   if (tryDirectSearchIntent(cmd)) {
                       if (speakReply) speakOut("Searching now.")
                       return
                   }
-                  val low = cmd.lowercase()
-                  if ("close" in low || "go home" in low) {
-                      val svc = VeloDropAccessibilityService.instance
-                      if (svc != null) svc.pressHome()
-                      else startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                      setStatus("Went Home")
-                      if (speakReply) speakOut("Going home.")
+                  if (openKnownApp(cmd)) {
+                      setStatus("Opened app.")
+                      if (speakReply) speakOut("Opening it now.")
                   } else {
-                      openKnownApp(cmd)
                       val msg = "Add your API key in VeloDrop for full AI control."
                       setStatus(msg)
                       if (speakReply) speakOut(msg)
@@ -1446,6 +1724,7 @@ jobs:
                   super.onDestroy()
                   runningTask.set(false)
                   wakeMode = false
+                  muteBeepStreams(false)
                   mainHandler.post {
                       try { speechRecognizer?.destroy() } catch (_: Exception) {}
                       speechRecognizer = null
@@ -1533,10 +1812,16 @@ jobs:
               inner class VeloDropBridge {
                   @JavascriptInterface
                   fun saveApiConfig(provider: String, apiKey: String, model: String, customInstructions: String) {
+                      saveApiConfigWithEndpoint(provider, apiKey, model, "", customInstructions)
+                  }
+
+                  @JavascriptInterface
+                  fun saveApiConfigWithEndpoint(provider: String, apiKey: String, model: String, endpoint: String, customInstructions: String) {
                       getSharedPreferences("velodrop_prefs", Context.MODE_PRIVATE).edit()
                           .putString("provider", provider)
                           .putString("apiKey", apiKey)
                           .putString("model", model)
+                          .putString("endpoint", endpoint)
                           .putString("customInstructions", customInstructions)
                           .apply()
                   }
