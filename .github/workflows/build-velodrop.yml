@@ -1327,7 +1327,12 @@ jobs:
                           val frame = VeloDropScreenService.latestFrameBase64
                           val nodesSummary = VeloDropAccessibilityService.instance?.getScreenNodesSummary() ?: ""
                           val isWebsiteAsk = Regex("\\b(website|web page|html|landing page|portfolio)\\b", RegexOption.IGNORE_CASE).containsMatchIn(goal)
-                          val result = callAiApi(provider, apiKey, model, endpoint, goal, history, frame, nodesSummary, installedSample, customRules, isWebsiteAsk, false)
+                          var result = callAiApi(provider, apiKey, model, endpoint, goal, history, frame, nodesSummary, installedSample, customRules, isWebsiteAsk, false)
+
+                          if (result.error != null && result.error.startsWith("HTTP 400") && frame.length > 100) {
+                              // Fallback: retry text + live UI element tree without image frame
+                              result = callAiApi(provider, apiKey, model, endpoint, goal, history, "", nodesSummary, installedSample, customRules, isWebsiteAsk, false)
+                          }
 
                           if (result.error != null) {
                               setStatus(result.error)
@@ -1684,11 +1689,18 @@ jobs:
                       val resp = BufferedReader(InputStreamReader(stream)).readText()
                       conn.disconnect()
                       if (code !in 200..299) {
+                          val serverMsg = try {
+                              val errJson = JSONObject(resp)
+                              errJson.optJSONObject("error")?.optString("message", "")
+                                  ?.ifBlank { errJson.optString("message", "") }
+                                  ?: ""
+                          } catch (_: Exception) { resp.take(120) }
+                          val shortMsg = serverMsg.replace("\n", " ").trim().take(120)
                           val hint = when (code) {
                               401, 403 -> "Invalid API key ($code) — update in API & MCP."
                               404 -> "Model '$model' not found ($code) — pick another."
                               429 -> "Rate limit hit (429) — wait a moment."
-                              else -> "API error (HTTP $code)."
+                              else -> if (shortMsg.isNotEmpty()) "HTTP $code: $shortMsg" else "API error (HTTP $code)."
                           }
                           return ApiResult("", hint)
                       }
