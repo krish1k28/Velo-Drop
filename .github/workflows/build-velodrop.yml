@@ -1017,6 +1017,8 @@ jobs:
           import android.widget.EditText
           import android.widget.LinearLayout
           import android.widget.TextView
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.RequestBody.Companion.toRequestBody
           import org.json.JSONArray
           import org.json.JSONObject
           import java.io.BufferedReader
@@ -2452,8 +2454,8 @@ jobs:
                       }
 
                       val client = if (isWebsiteAsk) websiteHttpClient else sharedHttpClient
-                      val reqMediaType = okhttp3.MediaType.get("application/json; charset=utf-8")
-                      val reqBody = okhttp3.RequestBody.create(reqMediaType, bodyStr)
+                      val reqMediaType = "application/json; charset=utf-8".toMediaType()
+                      val reqBody = bodyStr.toRequestBody(reqMediaType)
                       val reqBuilder = okhttp3.Request.Builder()
                           .url(endpoint)
                           .post(reqBody)
