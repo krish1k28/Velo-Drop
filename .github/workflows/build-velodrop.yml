@@ -62,17 +62,27 @@ jobs:
               s = s.replace('<application', q_xml, 1)
           open(p, 'w').write(s)
           PY
-          python3 - << GRADLE_PY
-          import glob
-          for gp in glob.glob("$ANDROID_DIR/app/build.gradle*"):
-              txt = open(gp).read()
-              if "com.squareup.okhttp3:okhttp" not in txt:
-                  if gp.endswith(".kts"):
-                      txt = txt.replace("dependencies {", 'dependencies {\n    implementation("com.squareup.okhttp3:okhttp:4.12.0")\n    implementation("com.google.mlkit:text-recognition:16.0.1")', 1)
-                  else:
-                      txt = txt.replace("dependencies {", "dependencies {\n    implementation 'com.squareup.okhttp3:okhttp:4.12.0'\n    implementation 'com.google.mlkit:text-recognition:16.0.1'", 1)
-                  open(gp, "w").write(txt)
-                  print("Added OkHttp to", gp)
+          python3 - << 'GRADLE_PY'
+          import os
+          for root, _, files in os.walk("."):
+              if "app" in root.split(os.sep):
+                  for fn in files:
+                      if fn.startswith("build.gradle"):
+                          gp = os.path.join(root, fn)
+                          txt = open(gp, "r", encoding="utf-8").read()
+                          changed = False
+                          if "dependencies {" in txt:
+                              if "com.squareup.okhttp3:okhttp" not in txt:
+                                  dep = '    implementation("com.squareup.okhttp3:okhttp:4.12.0")' if fn.endswith(".kts") else "    implementation 'com.squareup.okhttp3:okhttp:4.12.0'"
+                                  txt = txt.replace("dependencies {", "dependencies {\n" + dep, 1)
+                                  changed = True
+                              if "com.google.mlkit:text-recognition" not in txt:
+                                  dep = '    implementation("com.google.mlkit:text-recognition:16.0.1")' if fn.endswith(".kts") else "    implementation 'com.google.mlkit:text-recognition:16.0.1'"
+                                  txt = txt.replace("dependencies {", "dependencies {\n" + dep, 1)
+                                  changed = True
+                          if changed:
+                              open(gp, "w", encoding="utf-8").write(txt)
+                              print("Injected OkHttp + ML Kit into", gp)
           GRADLE_PY
           if [ ! -f "$ANDROID_DIR/app/src/main/res/xml/accessibility_service_config.xml" ]; then
             printf '<?xml version="1.0" encoding="utf-8"?>\n<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android" android:accessibilityEventTypes="typeAllMask" android:accessibilityFeedbackType="feedbackGeneric" android:canPerformGestures="true" android:canRetrieveWindowContent="true" android:notificationTimeout="100" />\n' > "$ANDROID_DIR/app/src/main/res/xml/accessibility_service_config.xml"
@@ -1928,11 +1938,11 @@ jobs:
                               hidePanelForAction()
                               Thread.sleep(180L)
                           }
+                          val isWebsiteAsk = Regex("\\b(website|web page|html|landing page|portfolio)\\b", RegexOption.IGNORE_CASE).containsMatchIn(goal)
                           val (griddedFrame, ocrSummary) = if (!isWebsiteAsk) VeloDropScreenService.buildGriddedFrameAndOcr() else ("" to "")
                           val frame = griddedFrame
                           val rawNodes = VeloDropAccessibilityService.instance?.getScreenNodesSummary() ?: ""
                           val nodesSummary = if (ocrSummary.isNotBlank()) "$rawNodes\nOn-device English OCR text (exact 0..1 coords):\n$ocrSummary" else rawNodes
-                          val isWebsiteAsk = Regex("\\b(website|web page|html|landing page|portfolio)\\b", RegexOption.IGNORE_CASE).containsMatchIn(goal)
                           var result = callAiApi(provider, apiKey, model, endpoint, goal, history, frame, nodesSummary, installedSample, customRules, isWebsiteAsk, false)
 
                           if (result.error != null && result.error.startsWith("HTTP 400") && frame.length > 100) {
