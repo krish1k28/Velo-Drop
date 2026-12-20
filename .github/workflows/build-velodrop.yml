@@ -900,11 +900,7 @@ jobs:
                                   "Tapped ($x, $y)"
                               }
                           }
-                          "tap_id" -> {
-                          val id = obj.optInt("id", -1)
-                          if (id > 0 && svc?.tapById(id) == true) "Tapped element [$id]" else if (target.isNotEmpty() && svc?.tapElementByText(target) == true) "Tapped $target" else "Element [$id] not found"
-                      }
-                      "tap_text" -> {
+                          "tap_text" -> {
                               val label = args.optString("text", "")
                               val ok = svc?.tapElementByText(label) ?: false
                               if (ok) "Tapped '$label'" else "Element '$label' not found"
@@ -2306,6 +2302,10 @@ jobs:
                       "open_app" -> {
                           val ok = openKnownApp(target.ifEmpty { goal })
                           return if (ok) "Opened $target." else "App '$target' not installed."
+                      }
+                      "tap_id" -> {
+                          val id = obj.optInt("id", -1)
+                          if (id > 0 && svc?.tapById(id) == true) "Tapped element [$id]" else if (target.isNotEmpty() && svc?.tapElementByText(target) == true) "Tapped $target" else "Element [$id] not found"
                       }
                       "tap_text" -> {
                           hidePanelForAction()
