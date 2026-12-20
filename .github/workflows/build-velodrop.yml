@@ -2445,9 +2445,6 @@ jobs:
                                       put("responseMimeType", "application/json")
                                       put("temperature", 0.2)
                                       put("maxOutputTokens", maxTok)
-                                      if (fastMode && !isWebsiteAsk && (model.startsWith("gemini-2.5") || model.startsWith("gemini-3") || model.startsWith("gemini-4"))) {
-                                          put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
-                                      }
                                   })
                               Triple("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey", body.toString(), emptyMap())
                           }
