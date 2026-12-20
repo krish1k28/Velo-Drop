@@ -123,9 +123,29 @@ jobs:
                   @Volatile
                   var latestFrameBase64: String = ""
                   @Volatile
+                  var frameSeq: Long = 0L
+                  @Volatile
+                  var forceCaptureNext: Boolean = false
+                  @Volatile
                   private var lastFrameSig: String = ""
                   @Volatile
                   private var lastGriddedResult: Pair<String, String>? = null
+
+                  fun invalidateCache() {
+                      lastFrameSig = ""
+                      lastGriddedResult = null
+                      forceCaptureNext = true
+                  }
+
+                  fun waitForFreshFrame(prevSeq: Long, maxWaitMs: Long = 1200L): Boolean {
+                      invalidateCache()
+                      val deadline = System.currentTimeMillis() + maxWaitMs
+                      while (System.currentTimeMillis() < deadline) {
+                          if (frameSeq > prevSeq) return true
+                          try { Thread.sleep(50L) } catch (_: Exception) { return false }
+                      }
+                      return frameSeq > prevSeq
+                  }
                   private var cachedRecognizer: com.google.mlkit.vision.text.TextRecognizer? = null
 
                   private fun getRecognizer(): com.google.mlkit.vision.text.TextRecognizer {
@@ -307,10 +327,11 @@ jobs:
                       imageReader?.setOnImageAvailableListener({ reader ->
                           val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
                           val now = System.currentTimeMillis()
-                          if (now - lastEncodeMs < 450L) {
+                          if (!forceCaptureNext && now - lastEncodeMs < 180L) {
                               image.close()
                               return@setOnImageAvailableListener
                           }
+                          forceCaptureNext = false
                           lastEncodeMs = now
                           var bmp: Bitmap? = null
                           var cropped: Bitmap? = null
@@ -326,6 +347,7 @@ jobs:
                               val out = ByteArrayOutputStream()
                               cropped.compress(Bitmap.CompressFormat.JPEG, 78, out)
                               latestFrameBase64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                              frameSeq++
                               out.close()
                           } catch (_: Exception) {
                           } finally {
@@ -587,30 +609,67 @@ jobs:
                   } catch (_: Exception) {}
               }
 
+              private val nodeCenterMap = java.util.concurrent.ConcurrentHashMap<Int, Pair<Float, Float>>()
+
+              fun tapById(id: Int): Boolean {
+                  val coords = nodeCenterMap[id] ?: return false
+                  tapAt(coords.first, coords.second)
+                  return true
+              }
+
+              private fun findBestClickRect(node: AccessibilityNodeInfo, dm: android.util.DisplayMetrics): android.graphics.Rect {
+                  val rect = android.graphics.Rect()
+                  var target: AccessibilityNodeInfo? = node
+                  if (!node.isClickable) {
+                      var p = node.parent
+                      var hops = 0
+                      while (p != null && hops < 4) {
+                          if (p.isClickable) {
+                              p.getBoundsInScreen(rect)
+                              if (rect.width() > 0 && rect.height() > 0 && rect.width() < (dm.widthPixels * 0.96f)) {
+                                  return rect
+                              }
+                              break
+                          }
+                          p = p.parent
+                          hops++
+                      }
+                  }
+                  target?.getBoundsInScreen(rect)
+                  return rect
+              }
+
               fun tapElementByText(query: String): Boolean {
                   val q = query.trim().lowercase()
                   if (q.isEmpty()) return false
                   val root = getTargetAppRoot() ?: return false
                   val dm = realMetrics()
-                  var exactNode: AccessibilityNodeInfo? = null
-                  var partialNode: AccessibilityNodeInfo? = null
-                  val rect = android.graphics.Rect()
+                  var exactClickable: AccessibilityNodeInfo? = null
+                  var exactAny: AccessibilityNodeInfo? = null
+                  var partialClickable: AccessibilityNodeInfo? = null
+                  var partialAny: AccessibilityNodeInfo? = null
                   fun walk(node: AccessibilityNodeInfo?) {
-                      if (node == null || exactNode != null) return
+                      if (node == null || exactClickable != null) return
                       if (node.packageName?.toString() == packageName) return
                       val t = (node.text?.toString() ?: "").trim()
                       val d = (node.contentDescription?.toString() ?: "").trim()
                       val label = if (t.isNotEmpty()) t else d
                       val low = label.lowercase()
                       if (node.isVisibleToUser && label.isNotEmpty()) {
-                          if (low == q) { exactNode = node; return }
-                          if (partialNode == null && low.contains(q)) partialNode = node
+                          val isClk = node.isClickable || (node.parent?.isClickable == true)
+                          if (low == q) {
+                              if (isClk) { exactClickable = node; return }
+                              if (exactAny == null) exactAny = node
+                          } else if (low.contains(q)) {
+                              if (isClk && partialClickable == null) partialClickable = node
+                              else if (partialAny == null) partialAny = node
+                          }
                       }
                       for (i in 0 until node.childCount) walk(node.getChild(i))
                   }
                   walk(root)
-                  val found = exactNode ?: partialNode ?: return false
-                  found.getBoundsInScreen(rect)
+                  val found = exactClickable ?: exactAny ?: partialClickable ?: partialAny ?: return false
+                  val rect = findBestClickRect(found, dm)
                   if (rect.width() > 0 && rect.height() > 0 && dm.widthPixels > 0 && dm.heightPixels > 0) {
                       tapAt(rect.exactCenterX() / dm.widthPixels, rect.exactCenterY() / dm.heightPixels)
                       return true
@@ -627,13 +686,13 @@ jobs:
                   val root = getTargetAppRoot() ?: return "Target app screen tree unavailable."
                   val dm = realMetrics()
                   if (dm.widthPixels <= 0 || dm.heightPixels <= 0) return ""
+                  nodeCenterMap.clear()
                   val sb = StringBuilder()
                   sb.append("Active target app: ").append(root.packageName ?: "unknown").append("\n")
-                  sb.append("Visible elements (normalized 0..1 coords):\n")
-                  val rect = android.graphics.Rect()
+                  sb.append("Visible UI elements (use tap_id with [ID] for 100% exact center taps!):\n")
                   var count = 0
                   fun walk(node: AccessibilityNodeInfo?) {
-                      if (node == null || count >= 70) return
+                      if (node == null || count >= 85) return
                       if (node.packageName?.toString() == packageName) return
                       if (node.isVisibleToUser) {
                           val text = (node.text?.toString() ?: "").replace("\n", " ").trim()
@@ -641,19 +700,29 @@ jobs:
                           val label = when {
                               text.isNotEmpty() -> text
                               desc.isNotEmpty() -> desc
+                              node.isClickable || node.isEditable -> "(icon button)"
                               else -> ""
                           }
                           if (label.isNotEmpty() && (node.isClickable || node.isEditable || label.length in 2..90)) {
-                              node.getBoundsInScreen(rect)
-                              if (rect.width() > 0 && rect.height() > 0) {
-                                  val nx = "%.2f".format(java.util.Locale.US, rect.exactCenterX() / dm.widthPixels)
-                                  val ny = "%.2f".format(java.util.Locale.US, rect.exactCenterY() / dm.heightPixels)
+                              val rect = findBestClickRect(node, dm)
+                              if (rect.width() > 6 && rect.height() > 6 && rect.width() <= dm.widthPixels && rect.height() <= dm.heightPixels) {
+                                  val cx = (rect.exactCenterX() / dm.widthPixels).coerceIn(0f, 1f)
+                                  val cy = (rect.exactCenterY() / dm.heightPixels).coerceIn(0f, 1f)
+                                  val x1 = (rect.left.toFloat() / dm.widthPixels).coerceIn(0f, 1f)
+                                  val y1 = (rect.top.toFloat() / dm.heightPixels).coerceIn(0f, 1f)
+                                  val x2 = (rect.right.toFloat() / dm.widthPixels).coerceIn(0f, 1f)
+                                  val y2 = (rect.bottom.toFloat() / dm.heightPixels).coerceIn(0f, 1f)
+                                  count++
+                                  nodeCenterMap[count] = cx to cy
                                   val flags = mutableListOf<String>()
                                   if (node.isClickable) flags.add("click")
                                   if (node.isEditable) flags.add("input")
+                                  if (node.isSelected) flags.add("selected")
                                   val flagStr = if (flags.isNotEmpty()) " [" + flags.joinToString(",") + "]" else ""
-                                  sb.append("- \"").append(label.take(70)).append("\"").append(flagStr).append(" (").append(nx).append(",").append(ny).append(")\n")
-                                  count++
+                                  sb.append("[$count] \"").append(label.take(65)).append("\"").append(flagStr)
+                                      .append(" center=(").append("%.2f".format(java.util.Locale.US, cx)).append(",").append("%.2f".format(java.util.Locale.US, cy))
+                                      .append(") box=[").append("%.2f".format(java.util.Locale.US, x1)).append(",").append("%.2f".format(java.util.Locale.US, y1))
+                                      .append("-").append("%.2f".format(java.util.Locale.US, x2)).append(",").append("%.2f".format(java.util.Locale.US, y2)).append("]\n")
                               }
                           }
                       }
@@ -831,7 +900,11 @@ jobs:
                                   "Tapped ($x, $y)"
                               }
                           }
-                          "tap_text" -> {
+                          "tap_id" -> {
+                          val id = obj.optInt("id", -1)
+                          if (id > 0 && svc?.tapById(id) == true) "Tapped element [$id]" else if (target.isNotEmpty() && svc?.tapElementByText(target) == true) "Tapped $target" else "Element [$id] not found"
+                      }
+                      "tap_text" -> {
                               val label = args.optString("text", "")
                               val ok = svc?.tapElementByText(label) ?: false
                               if (ok) "Tapped '$label'" else "Element '$label' not found"
@@ -2021,6 +2094,7 @@ jobs:
                               Thread.sleep(if (fastMode) 90L else 160L)
                           }
                           val isWebsiteAsk = Regex("\\b(website|web page|html|landing page|portfolio)\\b", RegexOption.IGNORE_CASE).containsMatchIn(goal)
+                          val seqBeforeAction = VeloDropScreenService.frameSeq
                           val (griddedFrame, ocrSummary) = if (!isWebsiteAsk) VeloDropScreenService.buildGriddedFrameAndOcr(fastMode) else ("" to "")
                           val frame = griddedFrame
                           val rawNodes = VeloDropAccessibilityService.instance?.getScreenNodesSummary() ?: ""
@@ -2094,7 +2168,7 @@ jobs:
                           val reason = obj.optString("reason", "").trim()
                           val waitMs = obj.optLong("waitMs", if (action in setOf("search_google", "search_youtube", "open_url", "open_app")) (if (fastMode) 750L else 1200L) else (if (fastMode) 350L else 650L)).coerceIn(150L, 3500L)
 
-                          val sig = "$action|$target|$textArg|${"%.2f".format(java.util.Locale.US, obj.optDouble("x", 0.5))}|${"%.2f".format(java.util.Locale.US, obj.optDouble("y", 0.5))}"
+                          val sig = "$action|${obj.optInt("id", -1)}|$target|$textArg|${"%.2f".format(java.util.Locale.US, obj.optDouble("x", 0.5))}|${"%.2f".format(java.util.Locale.US, obj.optDouble("y", 0.5))}"
                           val frameHash = if (frame.length > 200) "${frame.length}:${frame.substring(100, 140)}" else "none"
                           if (sig == lastSignature && action != "wait" && action != "web_lookup") {
                               repeatCount++
@@ -2137,7 +2211,12 @@ jobs:
                           }
 
                           if (action in setOf("build_website", "write_email")) break
-                          sleepChunked(waitMs)
+                          // Give the app a moment to initiate the transition, then WAIT for a fresh post-action screenshot
+                          // so the AI NEVER double-taps a stale pre-tap screen!
+                          sleepChunked(if (action in setOf("tap", "tap_id", "tap_text", "drag", "swipe", "press_enter")) (if (fastMode) 480L else 700L) else waitMs)
+                          if (action in setOf("tap", "tap_id", "tap_text", "drag", "swipe", "press_enter", "open_app", "search_google", "search_youtube", "open_url")) {
+                              VeloDropScreenService.waitForFreshFrame(seqBeforeAction, if (fastMode) 900L else 1500L)
+                          }
                       }
                       runningTask.set(false)
                       if (wakeMode) scheduleWakeRestart(1200L)
@@ -2367,7 +2446,7 @@ jobs:
                           You SEE the live screen (with a faint labeled .1 to .9 coordinate grid drawn ONLY for you), the Android UI element tree, AND English OCR text with exact normalized coordinates (0.0 to 1.0). Read the grid lines & OCR coords carefully before tapping!
                           Installed apps on this device: $installedApps.
                           CAPABILITIES:
-                          - Control Android: search_google, search_youtube, open_url, open_app (ANY installed app/game), tap_text, tap, swipe, scroll_down, scroll_up, type, press_enter, wait, go_home, go_back, close_app, open_recents.
+                          - Control Android: tap_id (BEST — exact [ID] from UI tree!), tap_text, tap (x,y 0..1 ONLY for games/icons missing from UI tree), drag (x,y -> x2,y2), swipe, scroll_down, scroll_up, type, press_enter, wait, search_google, search_youtube, open_url, open_app, go_home, go_back, close_app, open_recents.
                           - Streaming/gaming: if the user says "I wanna stream X" or "I wanna play X", open the game AND streaming app (e.g. Twitch, Prism Live, Streamlabs, Mobizen, YouTube) using an "actions" array so both launch cleanly, then guide/tap to select the game window!
                           - Build websites: action "build_website" with full HTML/CSS/JS in "html" and "filename".
                           - Write emails: action "write_email" with "target", "subject", and "text".
@@ -2375,7 +2454,9 @@ jobs:
                           - NEVER tap "Continue" blindly before actually completing the task or puzzle on screen! If a tap didn't change the screen, pick a DIFFERENT element/coordinate or stop and explain honestly.
                           - Catch mistakes / answer questions: action "done" with a short, crisp spoken reply in "reason".
                           RULES:
-                          - FIRST write a concise internal check in "plan": cross-check the faint .1-.9 grid lines, the Accessibility UI element tree, AND the English OCR text coordinates so your tap lands dead-center on the right button, and verify you are NOT tapping an unrelated button like Continue prematurely.
+                          - ACCURACY PRIORITY: (1) If the button appears in the UI element list with an [ID], ALWAYS use {"action":"tap_id","id":<ID>} for 100% pixel-perfect center tapping! (2) Otherwise use tap_text. (3) ONLY use tap (x,y) for canvas/game objects (like Roblox/chess) after cross-checking the faint .1-.9 grid lines AND English OCR coords.
+                          - ANTI-DOUBLE-TAP RULE: Each screenshot is already freshly captured after waiting for the previous tap to settle. If a page looks mid-transition or loading, output {"action":"wait","waitMs":600} instead of tapping the same spot twice!
+                          - FIRST write a concise internal check in "plan": confirm exact [ID] or (x,y) center, and verify you are NOT tapping an unrelated button prematurely.
                           - Use "drag" (x,y -> x2,y2) when moving objects/sliders/pieces on screen.
                           - NEVER output raw code or tutorials. Always return ONE raw JSON object ({"plan":"brief check","action":"...",...} or fast batch {"plan":"...","actions":[{"action":"...","target":"...","waitMs":800}],"complete":false,"reason":"..."}).
                           - Keep reason short & natural (1 sentence).
