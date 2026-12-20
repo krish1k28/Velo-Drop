@@ -68,9 +68,9 @@ jobs:
               txt = open(gp).read()
               if "com.squareup.okhttp3:okhttp" not in txt:
                   if gp.endswith(".kts"):
-                      txt = txt.replace("dependencies {", 'dependencies {\n    implementation("com.squareup.okhttp3:okhttp:4.12.0")', 1)
+                      txt = txt.replace("dependencies {", 'dependencies {\n    implementation("com.squareup.okhttp3:okhttp:4.12.0")\n    implementation("com.google.mlkit:text-recognition:16.0.1")', 1)
                   else:
-                      txt = txt.replace("dependencies {", "dependencies {\n    implementation 'com.squareup.okhttp3:okhttp:4.12.0'", 1)
+                      txt = txt.replace("dependencies {", "dependencies {\n    implementation 'com.squareup.okhttp3:okhttp:4.12.0'\n    implementation 'com.google.mlkit:text-recognition:16.0.1'", 1)
                   open(gp, "w").write(txt)
                   print("Added OkHttp to", gp)
           GRADLE_PY
@@ -108,6 +108,80 @@ jobs:
                   const val ACTION_STOP = "com.velodrop.app.STOP_CAST"
                   @Volatile
                   var latestFrameBase64: String = ""
+
+                  fun buildGriddedFrameAndOcr(): Pair<String, String> {
+                      val rawB64 = latestFrameBase64
+                      if (rawB64.length < 100) return "" to ""
+                      var srcBmp: Bitmap? = null
+                      var workBmp: Bitmap? = null
+                      return try {
+                          val bytes = Base64.decode(rawB64, Base64.DEFAULT)
+                          srcBmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return rawB64 to ""
+                          val w = srcBmp.width
+                          val h = srcBmp.height
+
+                          // 1. Run lightweight English-only ML Kit OCR on the clean ungridded frame
+                          var ocrText = ""
+                          try {
+                              val img = com.google.mlkit.vision.common.InputImage.fromBitmap(srcBmp, 0)
+                              val recognizer = com.google.mlkit.vision.text.TextRecognition.getClient(
+                                  com.google.mlkit.vision.text.latin.TextRecognizerOptions.DEFAULT_OPTIONS
+                              )
+                              val task = recognizer.process(img)
+                              val visionText = com.google.android.gms.tasks.Tasks.await(task, 2500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                              val sb = StringBuilder()
+                              var count = 0
+                              for (block in visionText.textBlocks) {
+                                  for (line in block.lines) {
+                                      if (count >= 45) break
+                                      val t = line.text.replace("\n", " ").trim()
+                                      val box = line.boundingBox ?: continue
+                                      if (t.isNotEmpty() && w > 0 && h > 0) {
+                                          val nx = "%.2f".format(java.util.Locale.US, box.exactCenterX() / w)
+                                          val ny = "%.2f".format(java.util.Locale.US, box.exactCenterY() / h)
+                                          sb.append("- \"").append(t.take(55)).append("\" (").append(nx).append(",").append(ny).append(")\n")
+                                          count++
+                                      }
+                                  }
+                              }
+                              recognizer.close()
+                              ocrText = sb.toString()
+                          } catch (_: Exception) {}
+
+                          // 2. Draw faint labeled 0.1..0.9 coordinate grid ONLY on the copy sent to the AI
+                          workBmp = srcBmp.copy(Bitmap.Config.ARGB_8888, true)
+                          val canvas = android.graphics.Canvas(workBmp)
+                          val linePaint = android.graphics.Paint().apply {
+                              color = android.graphics.Color.argb(65, 34, 211, 238)
+                              strokeWidth = 1.5f
+                          }
+                          val lblPaint = android.graphics.Paint().apply {
+                              color = android.graphics.Color.argb(190, 255, 255, 0)
+                              textSize = (minOf(w, h) * 0.024f).coerceIn(14f, 24f)
+                              isAntiAlias = true
+                              setShadowLayer(2f, 1f, 1f, android.graphics.Color.BLACK)
+                          }
+                          for (i in 1..9) {
+                              val f = i / 10f
+                              val x = w * f
+                              val y = h * f
+                              canvas.drawLine(x, 0f, x, h.toFloat(), linePaint)
+                              canvas.drawLine(0f, y, w.toFloat(), y, linePaint)
+                              canvas.drawText(".${i}", x + 3f, lblPaint.textSize + 4f, lblPaint)
+                              canvas.drawText(".${i}", 4f, y - 3f, lblPaint)
+                          }
+                          val out = ByteArrayOutputStream()
+                          workBmp.compress(Bitmap.CompressFormat.JPEG, 66, out)
+                          val gridded = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                          out.close()
+                          gridded to ocrText
+                      } catch (_: Exception) {
+                          rawB64 to ""
+                      } finally {
+                          workBmp?.recycle()
+                          srcBmp?.recycle()
+                      }
+                  }
               }
 
               private var mediaProjection: MediaProjection? = null
@@ -180,8 +254,9 @@ jobs:
                       val dm = android.util.DisplayMetrics()
                       @Suppress("DEPRECATION")
                       (getSystemService(Context.WINDOW_SERVICE) as android.view.WindowManager).defaultDisplay.getRealMetrics(dm)
-                      val w = (dm.widthPixels / 2).coerceAtLeast(360)
-                      val h = (dm.heightPixels / 2).coerceAtLeast(640)
+                      val scale = minOf(0.70f, 900f / maxOf(dm.widthPixels, 1))
+                      val w = (dm.widthPixels * scale).toInt().coerceAtLeast(360)
+                      val h = (dm.heightPixels * scale).toInt().coerceAtLeast(540)
                       imageReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
                       virtualDisplay = mediaProjection?.createVirtualDisplay(
                           "VeloDropDisplay",
@@ -190,24 +265,34 @@ jobs:
                           imageReader?.surface, null, bgHandler
                       )
 
+                      var lastEncodeMs = 0L
                       imageReader?.setOnImageAvailableListener({ reader ->
                           val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                          val now = System.currentTimeMillis()
+                          if (now - lastEncodeMs < 450L) {
+                              image.close()
+                              return@setOnImageAvailableListener
+                          }
+                          lastEncodeMs = now
+                          var bmp: Bitmap? = null
+                          var cropped: Bitmap? = null
                           try {
                               val plane = image.planes[0]
                               val buffer = plane.buffer
                               val pixelStride = plane.pixelStride
                               val rowStride = plane.rowStride
                               val rowPadding = rowStride - pixelStride * w
-                              val bmp = Bitmap.createBitmap(w + rowPadding / pixelStride, h, Bitmap.Config.ARGB_8888)
+                              bmp = Bitmap.createBitmap(w + rowPadding / pixelStride, h, Bitmap.Config.ARGB_8888)
                               bmp.copyPixelsFromBuffer(buffer)
-                              val cropped = Bitmap.createBitmap(bmp, 0, 0, w, h)
+                              cropped = if (rowPadding > 0) Bitmap.createBitmap(bmp, 0, 0, w, h) else bmp
                               val out = ByteArrayOutputStream()
-                              cropped.compress(Bitmap.CompressFormat.JPEG, 48, out)
+                              cropped.compress(Bitmap.CompressFormat.JPEG, 66, out)
                               latestFrameBase64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-                              bmp.recycle()
-                              cropped.recycle()
+                              out.close()
                           } catch (_: Exception) {
                           } finally {
+                              if (cropped != null && cropped !== bmp) cropped.recycle()
+                              bmp?.recycle()
                               image.close()
                           }
                       }, bgHandler)
@@ -957,7 +1042,7 @@ jobs:
               }
 
               private fun speakOut(text: String, onDone: (() -> Unit)? = null) {
-                  val clean = text.replace(Regex("```[\\s\\S]*?```"), " ").replace(Regex("[*_#`]"), "").trim()
+                  val clean = text.replace(Regex("```[\\s\\S]*?```"), " ").replace(Regex("[*_#`]"), "").replace(Regex("\\s+"), " ").trim()
                   if (clean.isEmpty() || clean.startsWith("{")) {
                       onDone?.invoke()
                       return
@@ -969,20 +1054,36 @@ jobs:
                           return@post
                       }
                       try {
-                          val uttId = "velo_${System.currentTimeMillis()}"
+                          val chunks = mutableListOf<String>()
+                          var remaining = clean.take(2000)
+                          while (remaining.length > 260) {
+                              val slice = remaining.substring(0, 260)
+                              val splitAt = maxOf(slice.lastIndexOf(". "), slice.lastIndexOf("! "), slice.lastIndexOf("? "), slice.lastIndexOf(", "))
+                              val idx = if (splitAt > 60) splitAt + 1 else slice.lastIndexOf(' ').takeIf { it > 60 } ?: 260
+                              chunks.add(remaining.substring(0, idx).trim())
+                              remaining = remaining.substring(idx).trim()
+                          }
+                          if (remaining.isNotEmpty()) chunks.add(remaining)
+                          if (chunks.isEmpty()) { onDone?.invoke(); return@post }
+
+                          val baseId = "velo_${System.currentTimeMillis()}"
+                          val lastId = "${baseId}_${chunks.size - 1}"
                           if (onDone != null) {
                               tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                                   override fun onStart(utteranceId: String?) {}
                                   override fun onDone(utteranceId: String?) {
-                                      if (utteranceId == uttId) mainHandler.post { onDone() }
+                                      if (utteranceId == lastId) mainHandler.post { onDone() }
                                   }
                                   @Deprecated("Deprecated in Java")
                                   override fun onError(utteranceId: String?) {
-                                      if (utteranceId == uttId) mainHandler.post { onDone() }
+                                      if (utteranceId == lastId) mainHandler.post { onDone() }
                                   }
                               })
                           }
-                          tts?.speak(clean.take(400), TextToSpeech.QUEUE_FLUSH, null, uttId)
+                          for (i in chunks.indices) {
+                              val mode = if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                              tts?.speak(chunks[i], mode, null, "${baseId}_$i")
+                          }
                       } catch (_: Exception) {
                           onDone?.invoke()
                       }
@@ -1827,8 +1928,10 @@ jobs:
                               hidePanelForAction()
                               Thread.sleep(180L)
                           }
-                          val frame = VeloDropScreenService.latestFrameBase64
-                          val nodesSummary = VeloDropAccessibilityService.instance?.getScreenNodesSummary() ?: ""
+                          val (griddedFrame, ocrSummary) = if (!isWebsiteAsk) VeloDropScreenService.buildGriddedFrameAndOcr() else ("" to "")
+                          val frame = griddedFrame
+                          val rawNodes = VeloDropAccessibilityService.instance?.getScreenNodesSummary() ?: ""
+                          val nodesSummary = if (ocrSummary.isNotBlank()) "$rawNodes\nOn-device English OCR text (exact 0..1 coords):\n$ocrSummary" else rawNodes
                           val isWebsiteAsk = Regex("\\b(website|web page|html|landing page|portfolio)\\b", RegexOption.IGNORE_CASE).containsMatchIn(goal)
                           var result = callAiApi(provider, apiKey, model, endpoint, goal, history, frame, nodesSummary, installedSample, customRules, isWebsiteAsk, false)
 
@@ -2154,7 +2257,7 @@ jobs:
                       val strictNote = if (strictRetry) "CRITICAL: Output ONLY one raw JSON object. No markdown, no code fences." else ""
                       val sys = """
                           You are Velo, a fast, intelligent autonomous Android AI.
-                          You SEE the live screen AND the UI element tree with exact normalized coordinates (0.0 to 1.0).
+                          You SEE the live screen (with a faint labeled .1 to .9 coordinate grid drawn ONLY for you), the Android UI element tree, AND English OCR text with exact normalized coordinates (0.0 to 1.0). Read the grid lines & OCR coords carefully before tapping!
                           Installed apps on this device: $installedApps.
                           CAPABILITIES:
                           - Control Android: search_google, search_youtube, open_url, open_app (ANY installed app/game), tap_text, tap, swipe, scroll_down, scroll_up, type, press_enter, wait, go_home, go_back, close_app, open_recents.
@@ -2408,7 +2511,7 @@ jobs:
                   fun speak(text: String) {
                       runOnUiThread {
                           if (ttsReady) {
-                              try { tts?.speak(text.take(450), TextToSpeech.QUEUE_FLUSH, null, "velo_main") } catch (_: Exception) {}
+                              try { tts?.speak(text.take(2000), TextToSpeech.QUEUE_FLUSH, null, "velo_main") } catch (_: Exception) {}
                           }
                       }
                   }
