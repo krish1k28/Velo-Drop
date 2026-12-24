@@ -122,14 +122,149 @@ jobs:
                   const val ACTION_STOP = "com.velodrop.app.STOP_CAST"
                   @Volatile
                   var latestFrameBase64: String = ""
+                  private val screenAudioLock = Any()
+                  private val screenAudioQueue = ArrayDeque<ByteArray>()
+                  @Volatile
+                  var screenAudioActive: Boolean = false
+
+                  fun pushScreenAudio(chunk: ByteArray) {
+                      synchronized(screenAudioLock) {
+                          if (screenAudioQueue.size >= 10) screenAudioQueue.removeFirst()
+                          screenAudioQueue.addLast(chunk)
+                      }
+                  }
+
+                  fun mixWithScreenAudio(micBuf: ByteArray, length: Int) {
+                      val sys = synchronized(screenAudioLock) {
+                          if (screenAudioQueue.isEmpty()) null else screenAudioQueue.removeFirst()
+                      } ?: return
+                      val count = minOf(length, sys.size) and 0x7FFFFFFE // even byte count for 16-bit PCM
+                      var i = 0
+                      while (i < count) {
+                          val mLo = micBuf[i].toInt() and 0xFF
+                          val mHi = micBuf[i + 1].toInt()
+                          val micSample = (mHi shl 8) or mLo
+                          val sLo = sys[i].toInt() and 0xFF
+                          val sHi = sys[i + 1].toInt()
+                          val sysSample = (sHi shl 8) or sLo
+                          val mixed = (micSample + (sysSample * 0.85f).toInt()).coerceIn(-32768, 32767)
+                          micBuf[i] = (mixed and 0xFF).toByte()
+                          micBuf[i + 1] = ((mixed shr 8) and 0xFF).toByte()
+                          i += 2
+                      }
+                  }
+
+                  fun buildZoomCrop(normX: Float, normY: Float, cropFrac: Float = 0.36f): Pair<String, android.graphics.RectF>? {
+                      val rawB64 = latestFrameBase64
+                      if (rawB64.length < 100) return null
+                      var srcBmp: Bitmap? = null
+                      var cropped: Bitmap? = null
+                      return try {
+                          val bytes = Base64.decode(rawB64, Base64.DEFAULT)
+                          srcBmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+                          val w = srcBmp.width
+                          val h = srcBmp.height
+                          val halfW = (cropFrac * 0.5f).coerceIn(0.10f, 0.35f)
+                          val halfH = (cropFrac * 0.5f).coerceIn(0.10f, 0.35f)
+                          var leftF = normX - halfW
+                          var topF = normY - halfH
+                          if (leftF < 0f) leftF = 0f
+                          if (topF < 0f) topF = 0f
+                          if (leftF + cropFrac > 1f) leftF = (1f - cropFrac).coerceAtLeast(0f)
+                          if (topF + cropFrac > 1f) topF = (1f - cropFrac).coerceAtLeast(0f)
+                          val px = (leftF * w).toInt().coerceIn(0, (w - 1).coerceAtLeast(0))
+                          val py = (topF * h).toInt().coerceIn(0, (h - 1).coerceAtLeast(0))
+                          val side = (cropFrac * minOf(w, h)).toInt().coerceAtLeast(1)
+                          val cw = side.coerceIn(1, w - px)
+                          val ch = side.coerceIn(1, h - py)
+                          cropped = Bitmap.createBitmap(srcBmp, px, py, cw, ch).copy(Bitmap.Config.ARGB_8888, true)
+                          val canvas = android.graphics.Canvas(cropped)
+                          val gPaint = android.graphics.Paint().apply {
+                              color = android.graphics.Color.argb(110, 34, 211, 238)
+                              strokeWidth = 1.5f
+                          }
+                          val tPaint = android.graphics.Paint().apply {
+                              color = android.graphics.Color.argb(235, 255, 255, 0)
+                              textSize = (minOf(cw, ch) * 0.045f).coerceIn(14f, 26f)
+                              isAntiAlias = true
+                              setShadowLayer(2f, 1f, 1f, android.graphics.Color.BLACK)
+                          }
+                          for (i in 1..9) {
+                              val f = i / 10f
+                              canvas.drawLine(cw * f, 0f, cw * f, ch.toFloat(), gPaint)
+                              canvas.drawLine(0f, ch * f, cw.toFloat(), ch * f, gPaint)
+                              canvas.drawText(".${i}", cw * f + 2f, tPaint.textSize + 2f, tPaint)
+                              canvas.drawText(".${i}", 3f, ch * f - 2f, tPaint)
+                          }
+                          // Pre-Zoom visual anchor: tiny red crosshair showing where the initial guess landed
+                          val anchorX = ((normX - leftF) / cropFrac * cw).coerceIn(0f, cw.toFloat())
+                          val anchorY = ((normY - topF) / cropFrac * ch).coerceIn(0f, ch.toFloat())
+                          val aPaint = android.graphics.Paint().apply {
+                              color = android.graphics.Color.argb(220, 239, 68, 68)
+                              strokeWidth = 2.5f
+                              style = android.graphics.Paint.Style.STROKE
+                              isAntiAlias = true
+                          }
+                          canvas.drawCircle(anchorX, anchorY, 10f, aPaint)
+                          canvas.drawLine(anchorX - 16f, anchorY, anchorX + 16f, anchorY, aPaint)
+                          canvas.drawLine(anchorX, anchorY - 16f, anchorX, anchorY + 16f, aPaint)
+                          val out = ByteArrayOutputStream()
+                          cropped.compress(Bitmap.CompressFormat.JPEG, 88, out)
+                          val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                          out.close()
+                          val normRect = android.graphics.RectF(
+                              px.toFloat() / w,
+                              py.toFloat() / h,
+                              (px + cw).toFloat() / w,
+                              (py + ch).toFloat() / h
+                          )
+                          b64 to normRect
+                      } catch (_: Exception) {
+                          null
+                      } finally {
+                          cropped?.recycle()
+                          srcBmp?.recycle()
+                      }
+                  }
+
+                  fun clearScreenAudio() {
+                      screenAudioActive = false
+                      synchronized(screenAudioLock) { screenAudioQueue.clear() }
+                  }
                   @Volatile
                   var frameSeq: Long = 0L
                   @Volatile
                   var forceCaptureNext: Boolean = false
                   @Volatile
+                  var activeAiMode: Boolean = false
+                  private val gridLinePaint = android.graphics.Paint().apply {
+                      color = android.graphics.Color.argb(65, 34, 211, 238)
+                      strokeWidth = 1.5f
+                  }
+                  private val somBoxPaint = android.graphics.Paint().apply {
+                      color = android.graphics.Color.argb(110, 6, 182, 212)
+                      style = android.graphics.Paint.Style.STROKE
+                      strokeWidth = 2f
+                  }
+                  private val somBgPaint = android.graphics.Paint().apply {
+                      color = android.graphics.Color.argb(230, 6, 182, 212)
+                      style = android.graphics.Paint.Style.FILL
+                  }
+                  private val somBorderPaint = android.graphics.Paint().apply {
+                      color = android.graphics.Color.argb(230, 15, 23, 42)
+                      style = android.graphics.Paint.Style.STROKE
+                      strokeWidth = 1.5f
+                  }
+                  private val ocrBgPaint = android.graphics.Paint().apply {
+                      color = android.graphics.Color.argb(215, 245, 158, 11)
+                      style = android.graphics.Paint.Style.FILL
+                  }
+                  @Volatile
                   private var lastFrameSig: String = ""
                   @Volatile
                   private var lastGriddedResult: Pair<String, String>? = null
+                  @Volatile
+                  private var lastOcrCenters: List<Triple<Int, Float, Float>> = emptyList()
 
                   fun invalidateCache() {
                       lastFrameSig = ""
@@ -137,11 +272,31 @@ jobs:
                       forceCaptureNext = true
                   }
 
+                  fun frameFingerprint(): String {
+                      val b = latestFrameBase64
+                      if (b.length < 200) return "empty"
+                      val step = maxOf(1, b.length / 12)
+                      val sb = StringBuilder()
+                      sb.append(b.length / 512).append(":")
+                      var i = 0
+                      while (i < b.length) {
+                          sb.append(b[i])
+                          i += step
+                      }
+                      return sb.toString()
+                  }
+
                   fun waitForFreshFrame(prevSeq: Long, maxWaitMs: Long = 1200L): Boolean {
                       invalidateCache()
                       val deadline = System.currentTimeMillis() + maxWaitMs
                       while (System.currentTimeMillis() < deadline) {
-                          if (frameSeq > prevSeq) return true
+                          if (frameSeq > prevSeq) {
+                              // Feature 11: brief settle check so we don't shoot mid-animation
+                              val fp1 = frameFingerprint()
+                              try { Thread.sleep(110L) } catch (_: Exception) { return true }
+                              val fp2 = frameFingerprint()
+                              if (fp1 == fp2 || System.currentTimeMillis() + 80L >= deadline) return true
+                          }
                           try { Thread.sleep(50L) } catch (_: Exception) { return false }
                       }
                       return frameSeq > prevSeq
@@ -165,12 +320,16 @@ jobs:
                       lastGriddedResult = null
                   }
 
-                  fun buildGriddedFrameAndOcr(fastMode: Boolean = true): Pair<String, String> {
+                  fun buildGriddedFrameAndOcr(fastMode: Boolean = true, uiBadges: List<Pair<Int, android.graphics.RectF>> = emptyList()): Pair<String, String> {
                       val rawB64 = latestFrameBase64
                       if (rawB64.length < 100) return "" to ""
                       val sig = "${rawB64.length}:${rawB64.substring(80, minOf(120, rawB64.length))}:${rawB64.takeLast(24)}"
                       val cached = lastGriddedResult
-                      if (sig == lastFrameSig && cached != null) return cached
+                      if (sig == lastFrameSig && cached != null) {
+                          val acc = VeloDropAccessibilityService.instance
+                          for ((oid, cx, cy) in lastOcrCenters) acc?.registerOcrCenter(oid, cx, cy)
+                          return cached
+                      }
                       var workBmp: Bitmap? = null
                       return try {
                           val bytes = Base64.decode(rawB64, Base64.DEFAULT)
@@ -179,38 +338,74 @@ jobs:
                           val w = workBmp.width
                           val h = workBmp.height
 
-                          // 1. Run lightweight cached English-only ML Kit OCR on the clean ungridded frame
+                          // 1. Smart English-only ML Kit OCR: skip on dense native apps in Fast mode (saves 300-900ms!),
+                          //    always run + boost line limit on games/canvas screens (< 4 UI nodes)!
                           var ocrText = ""
-                          try {
+                          val skipOcrFast = fastMode && uiBadges.size >= 18
+                          val isCanvasLike = uiBadges.size < 4
+                          if (!skipOcrFast) try {
                               val img = com.google.mlkit.vision.common.InputImage.fromBitmap(workBmp, 0)
                               val task = getRecognizer().process(img)
-                              val timeoutMs = if (fastMode) 900L else 1800L
+                              val timeoutMs = when {
+                                  isCanvasLike -> 1600L
+                                  fastMode -> 750L
+                                  else -> 1500L
+                              }
                               val visionText = com.google.android.gms.tasks.Tasks.await(task, timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
                               val sb = StringBuilder()
                               var count = 0
-                              val maxLines = if (fastMode) 35 else 45
+                              val maxLines = if (isCanvasLike) 55 else if (fastMode) 30 else 45
+                              val ocrBadges = mutableListOf<Triple<Int, Float, Float>>()
+                              val ocrCenters = mutableListOf<Triple<Int, Float, Float>>()
                               for (block in visionText.textBlocks) {
                                   for (line in block.lines) {
                                       if (count >= maxLines) break
                                       val t = line.text.replace("\n", " ").trim()
                                       val box = line.boundingBox ?: continue
                                       if (t.isNotEmpty() && w > 0 && h > 0) {
-                                          val nx = "%.2f".format(java.util.Locale.US, box.exactCenterX() / w)
-                                          val ny = "%.2f".format(java.util.Locale.US, box.exactCenterY() / h)
-                                          sb.append("- \"").append(t.take(50)).append("\" (").append(nx).append(",").append(ny).append(")\n")
+                                          val cx = (box.exactCenterX() / w).coerceIn(0f, 1f)
+                                          val cy = (box.exactCenterY() / h).coerceIn(0f, 1f)
+                                          // Deduplicate: skip OCR text already covered by a native Accessibility UI badge
+                                          val coveredByUi = uiBadges.any { (_, rf) ->
+                                              cx >= rf.left - 0.01f && cx <= rf.right + 0.01f &&
+                                              cy >= rf.top - 0.01f && cy <= rf.bottom + 0.01f
+                                          }
+                                          if (coveredByUi || t.length <= 1) continue
                                           count++
+                                          val ocrId = 100 + count
+                                          VeloDropAccessibilityService.instance?.registerOcrCenter(ocrId, cx, cy)
+                                          ocrCenters.add(Triple(ocrId, cx, cy))
+                                          ocrBadges.add(Triple(ocrId, box.left.toFloat(), box.top.toFloat()))
+                                          val nx = "%.2f".format(java.util.Locale.US, cx)
+                                          val ny = "%.2f".format(java.util.Locale.US, cy)
+                                          sb.append("[$ocrId] \"").append(t.take(50)).append("\" (").append(nx).append(",").append(ny).append(")\n")
                                       }
                                   }
                               }
                               ocrText = sb.toString()
+                              lastOcrCenters = ocrCenters
+                              // Draw amber Set-of-Mark badges for OCR text items (great for games/canvas)
+                              val oCanvas = android.graphics.Canvas(workBmp)
+                              val oBg = ocrBgPaint
+                              val oTxt = android.graphics.Paint().apply {
+                                  color = android.graphics.Color.BLACK
+                                  textSize = (minOf(w, h) * 0.020f).coerceIn(12f, 18f)
+                                  isAntiAlias = true
+                                  isFakeBoldText = true
+                              }
+                              for ((oid, ox, oy) in ocrBadges) {
+                                  val lbl = oid.toString()
+                                  val tw = oTxt.measureText(lbl)
+                                  val px = ox.coerceIn(0f, (w - tw - 6f).coerceAtLeast(0f))
+                                  val py = (oy - oTxt.textSize - 2f).coerceIn(0f, (h - oTxt.textSize - 4f).coerceAtLeast(0f))
+                                  oCanvas.drawRoundRect(px, py, px + tw + 6f, py + oTxt.textSize + 4f, 4f, 4f, oBg)
+                                  oCanvas.drawText(lbl, px + 3f, py + oTxt.textSize, oTxt)
+                              }
                           } catch (_: Exception) {}
 
                           // 2. Draw faint labeled 0.1..0.9 coordinate grid in-place (zero extra bitmap copy)
                           val canvas = android.graphics.Canvas(workBmp)
-                          val linePaint = android.graphics.Paint().apply {
-                              color = android.graphics.Color.argb(65, 34, 211, 238)
-                              strokeWidth = 1.5f
-                          }
+                          val linePaint = gridLinePaint
                           val lblPaint = android.graphics.Paint().apply {
                               color = android.graphics.Color.argb(190, 255, 255, 0)
                               textSize = (minOf(w, h) * 0.024f).coerceIn(14f, 24f)
@@ -226,8 +421,43 @@ jobs:
                               canvas.drawText(".${i}", x + 3f, lblPaint.textSize + 4f, lblPaint)
                               canvas.drawText(".${i}", 4f, y - 3f, lblPaint)
                           }
+                          // 3. Draw Set-of-Mark (SoM) numbered pill tags on Accessibility UI elements
+                          val badgeBoxPaint = somBoxPaint
+                          val badgeBgPaint = somBgPaint
+                          val badgeScale = if (uiBadges.size > 40) 0.018f else 0.022f
+                          val badgeTxtPaint = android.graphics.Paint().apply {
+                              color = android.graphics.Color.BLACK
+                              textSize = (minOf(w, h) * badgeScale).coerceIn(12f, 20f)
+                              isAntiAlias = true
+                              isFakeBoldText = true
+                          }
+                          for ((bid, rf) in uiBadges.take(65)) {
+                              if (rf.bottom < 0.035f || rf.top > 0.98f) continue
+                              val lx = rf.left * w
+                              val ty = rf.top * h
+                              val rx = rf.right * w
+                              val by = rf.bottom * h
+                              if (rx - lx < 8f || by - ty < 8f) continue
+                              canvas.drawRect(lx, ty, rx, by, badgeBoxPaint)
+                              val lbl = bid.toString()
+                              val tw = badgeTxtPaint.measureText(lbl)
+                              val px = lx.coerceIn(0f, (w - tw - 6f).coerceAtLeast(0f))
+                              val badgeH = badgeTxtPaint.textSize + 4f
+                              val py = (if (ty > badgeH + 2f) ty - badgeH - 1f else ty).coerceIn(0f, (h - badgeH).coerceAtLeast(0f))
+                              val badgeBorderPaint = somBorderPaint
+                              canvas.drawRoundRect(px, py, px + tw + 6f, py + badgeH, 4f, 4f, badgeBgPaint)
+                              canvas.drawRoundRect(px, py, px + tw + 6f, py + badgeH, 4f, 4f, badgeBorderPaint)
+                              canvas.drawText(lbl, px + 3f, py + badgeTxtPaint.textSize, badgeTxtPaint)
+                          }
                           val out = ByteArrayOutputStream()
-                          workBmp.compress(Bitmap.CompressFormat.JPEG, if (fastMode) 68 else 76, out)
+                          var q = if (fastMode) 68 else 86
+                          workBmp.compress(Bitmap.CompressFormat.JPEG, q, out)
+                          // Feature 10: Adaptive JPEG cap (~260KB) so slow connections never time out
+                          if (out.size() > 260_000 && q > 55) {
+                              out.reset()
+                              q -= 14
+                              workBmp.compress(Bitmap.CompressFormat.JPEG, q, out)
+                          }
                           val gridded = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
                           out.close()
                           val result = gridded to ocrText
@@ -247,11 +477,20 @@ jobs:
               private var imageReader: ImageReader? = null
               private var bgThread: HandlerThread? = null
               private var bgHandler: Handler? = null
+              private var playbackAudioRecord: android.media.AudioRecord? = null
+              private var playbackAudioThread: Thread? = null
+              @Volatile
+              private var capturingAudio = false
 
               override fun onBind(intent: Intent?): IBinder? = null
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
                   if (intent?.action == ACTION_STOP) {
+                      capturingAudio = false
+                      clearScreenAudio()
+                      try { playbackAudioRecord?.stop() } catch (_: Exception) {}
+                      try { playbackAudioRecord?.release() } catch (_: Exception) {}
+                      playbackAudioRecord = null
                       latestFrameBase64 = ""
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                           stopForeground(STOP_FOREGROUND_REMOVE)
@@ -324,10 +563,12 @@ jobs:
                       )
 
                       var lastEncodeMs = 0L
+                      val captureOut = ByteArrayOutputStream(65536)
                       imageReader?.setOnImageAvailableListener({ reader ->
                           val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
                           val now = System.currentTimeMillis()
-                          if (!forceCaptureNext && now - lastEncodeMs < 180L) {
+                          val minInterval = if (activeAiMode) 200L else 1500L
+                          if (!forceCaptureNext && now - lastEncodeMs < minInterval) {
                               image.close()
                               return@setOnImageAvailableListener
                           }
@@ -344,11 +585,11 @@ jobs:
                               bmp = Bitmap.createBitmap(w + rowPadding / pixelStride, h, Bitmap.Config.ARGB_8888)
                               bmp.copyPixelsFromBuffer(buffer)
                               cropped = if (rowPadding > 0) Bitmap.createBitmap(bmp, 0, 0, w, h) else bmp
-                              val out = ByteArrayOutputStream()
-                              cropped.compress(Bitmap.CompressFormat.JPEG, 78, out)
-                              latestFrameBase64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                              captureOut.reset()
+                              val capQ = if (activeAiMode) 78 else 58
+                              cropped.compress(Bitmap.CompressFormat.JPEG, capQ, captureOut)
+                              latestFrameBase64 = Base64.encodeToString(captureOut.toByteArray(), Base64.NO_WRAP)
                               frameSeq++
-                              out.close()
                           } catch (_: Exception) {
                           } finally {
                               if (cropped != null && cropped !== bmp) cropped.recycle()
@@ -356,12 +597,65 @@ jobs:
                               image.close()
                           }
                       }, bgHandler)
+
+                      // Start internal screen/device audio capture (Android 10+, ~32KB ring buffer)
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mediaProjection != null) {
+                          val hasMicPerm = checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                          if (hasMicPerm) {
+                              try {
+                                  val cfg = android.media.AudioPlaybackCaptureConfiguration.Builder(mediaProjection!!)
+                                      .addMatchingUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                                      .addMatchingUsage(android.media.AudioAttributes.USAGE_GAME)
+                                      .addMatchingUsage(android.media.AudioAttributes.USAGE_UNKNOWN)
+                                      .build()
+                                  val sampleRate = 16000
+                                  val format = android.media.AudioFormat.Builder()
+                                      .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                                      .setSampleRate(sampleRate)
+                                      .setChannelMask(android.media.AudioFormat.CHANNEL_IN_MONO)
+                                      .build()
+                                  val minBuf = android.media.AudioRecord.getMinBufferSize(
+                                      sampleRate,
+                                      android.media.AudioFormat.CHANNEL_IN_MONO,
+                                      android.media.AudioFormat.ENCODING_PCM_16BIT
+                                  )
+                                  if (minBuf > 0) {
+                                      val rec = android.media.AudioRecord.Builder()
+                                          .setAudioFormat(format)
+                                          .setBufferSizeInBytes(maxOf(minBuf * 2, 4096))
+                                          .setAudioPlaybackCaptureConfig(cfg)
+                                          .build()
+                                      playbackAudioRecord = rec
+                                      capturingAudio = true
+                                      screenAudioActive = true
+                                      rec.startRecording()
+                                      playbackAudioThread = Thread {
+                                          val aBuf = ByteArray(3200) // ~100ms chunks
+                                          while (capturingAudio) {
+                                              val r = try { rec.read(aBuf, 0, aBuf.size) } catch (_: Exception) { -1 }
+                                              if (r > 0) {
+                                                  pushScreenAudio(if (r == aBuf.size) aBuf.copyOf() else aBuf.copyOf(r))
+                                              }
+                                          }
+                                      }.apply { start() }
+                                  }
+                              } catch (_: Exception) {
+                                  screenAudioActive = false
+                              }
+                          }
+                      }
                   }
                   return START_NOT_STICKY
               }
 
               override fun onDestroy() {
                   super.onDestroy()
+                  capturingAudio = false
+                  clearScreenAudio()
+                  try { playbackAudioRecord?.stop() } catch (_: Exception) {}
+                  try { playbackAudioRecord?.release() } catch (_: Exception) {}
+                  playbackAudioRecord = null
+                  playbackAudioThread = null
                   latestFrameBase64 = ""
                   releaseRecognizer()
                   try { virtualDisplay?.release() } catch (_: Exception) {}
@@ -517,8 +811,8 @@ jobs:
 
               fun tapAt(normX: Float, normY: Float) {
                   val dm = realMetrics()
-                  val x = normX.coerceIn(0f, 1f) * dm.widthPixels
-                  val y = normY.coerceIn(0f, 1f) * dm.heightPixels
+                  val x = normX.coerceIn(0.015f, 0.985f) * dm.widthPixels
+                  val y = normY.coerceIn(0.015f, 0.985f) * dm.heightPixels
                   showCursorAt(x, y)
                   val path = Path().apply { moveTo(x, y) }
                   val stroke = GestureDescription.StrokeDescription(path, 0, 60)
@@ -610,11 +904,23 @@ jobs:
               }
 
               private val nodeCenterMap = java.util.concurrent.ConcurrentHashMap<Int, Pair<Float, Float>>()
+              private val nodeLabelMap = java.util.concurrent.ConcurrentHashMap<Int, String>()
+              private val nodeBadgeMap = java.util.concurrent.ConcurrentHashMap<Int, android.graphics.RectF>()
+
+              fun getLabelForId(id: Int): String = nodeLabelMap[id] ?: ""
 
               fun tapById(id: Int): Boolean {
                   val coords = nodeCenterMap[id] ?: return false
                   tapAt(coords.first, coords.second)
                   return true
+              }
+
+              fun registerOcrCenter(id: Int, cx: Float, cy: Float) {
+                  nodeCenterMap[id] = cx to cy
+              }
+
+              fun getNodeBadges(): List<Pair<Int, android.graphics.RectF>> {
+                  return nodeBadgeMap.entries.map { it.key to it.value }
               }
 
               private fun findBestClickRect(node: AccessibilityNodeInfo, dm: android.util.DisplayMetrics): android.graphics.Rect {
@@ -626,7 +932,7 @@ jobs:
                       while (p != null && hops < 4) {
                           if (p.isClickable) {
                               p.getBoundsInScreen(rect)
-                              if (rect.width() > 0 && rect.height() > 0 && rect.width() < (dm.widthPixels * 0.96f)) {
+                              if (rect.width() > 0 && rect.height() > 0 && rect.width() < (dm.widthPixels * 0.96f) && rect.height() < (dm.heightPixels * 0.95f)) {
                                   return rect
                               }
                               break
@@ -640,7 +946,7 @@ jobs:
               }
 
               fun tapElementByText(query: String): Boolean {
-                  val q = query.trim().lowercase()
+                  val q = query.trim().lowercase().replace(Regex("[^a-z0-9 ]"), "").trim()
                   if (q.isEmpty()) return false
                   val root = getTargetAppRoot() ?: return false
                   val dm = realMetrics()
@@ -654,7 +960,7 @@ jobs:
                       val t = (node.text?.toString() ?: "").trim()
                       val d = (node.contentDescription?.toString() ?: "").trim()
                       val label = if (t.isNotEmpty()) t else d
-                      val low = label.lowercase()
+                      val low = label.lowercase().replace(Regex("[^a-z0-9 ]"), "").trim()
                       if (node.isVisibleToUser && label.isNotEmpty()) {
                           val isClk = node.isClickable || (node.parent?.isClickable == true)
                           if (low == q) {
@@ -682,13 +988,41 @@ jobs:
                   return false
               }
 
+              private fun inheritChildLabel(node: AccessibilityNodeInfo): String {
+                  val parts = mutableListOf<String>()
+                  fun gather(n: AccessibilityNodeInfo?, depth: Int) {
+                      if (n == null || depth > 2 || parts.size >= 3) return
+                      val t = (n.text?.toString() ?: "").replace("\n", " ").trim()
+                      val d = (n.contentDescription?.toString() ?: "").replace("\n", " ").trim()
+                      val v = if (t.isNotEmpty()) t else d
+                      if (v.isNotEmpty() && !parts.contains(v)) parts.add(v.take(25))
+                      for (i in 0 until n.childCount) gather(n.getChild(i), depth + 1)
+                  }
+                  gather(node, 0)
+                  return parts.joinToString(" ").take(45)
+              }
+
               fun getScreenNodesSummary(): String {
                   val root = getTargetAppRoot() ?: return "Target app screen tree unavailable."
                   val dm = realMetrics()
                   if (dm.widthPixels <= 0 || dm.heightPixels <= 0) return ""
                   nodeCenterMap.clear()
+                  nodeBadgeMap.clear()
+                  nodeLabelMap.clear()
+                  val labelCounts = HashMap<String, Int>()
                   val sb = StringBuilder()
-                  sb.append("Active target app: ").append(root.packageName ?: "unknown").append("\n")
+                  val orient = if (dm.widthPixels > dm.heightPixels) "LANDSCAPE" else "PORTRAIT"
+                  val imeOpen = try {
+                      windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+                  } catch (_: Exception) { false }
+                  val appWinCount = try {
+                      windows.count { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION }
+                  } catch (_: Exception) { 1 }
+                  sb.append("Active target app: ").append(root.packageName ?: "unknown")
+                      .append(" | ").append(orient).append(" ").append(dm.widthPixels).append("x").append(dm.heightPixels)
+                      .append(if (imeOpen) " [KEYBOARD IS OPEN — bottom buttons may be hidden! Use press_enter or go_back to close]" else "")
+                      .append(if (appWinCount > 1) " [MODAL/POPUP DETECTED]" else "")
+                      .append("\n")
                   sb.append("Visible UI elements (use tap_id with [ID] for 100% exact center taps!):\n")
                   var count = 0
                   fun walk(node: AccessibilityNodeInfo?) {
@@ -697,27 +1031,63 @@ jobs:
                       if (node.isVisibleToUser) {
                           val text = (node.text?.toString() ?: "").replace("\n", " ").trim()
                           val desc = (node.contentDescription?.toString() ?: "").replace("\n", " ").trim()
-                          val label = when {
+                          val inherited = if (text.isEmpty() && desc.isEmpty() && node.isClickable) inheritChildLabel(node) else ""
+                          val hint = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                              (node.hintText?.toString() ?: "").replace("\n", " ").trim()
+                          } else ""
+                          val rawLabel = when {
                               text.isNotEmpty() -> text
                               desc.isNotEmpty() -> desc
+                              hint.isNotEmpty() -> "hint:$hint"
+                              inherited.isNotEmpty() -> inherited
                               node.isClickable || node.isEditable -> "(icon button)"
                               else -> ""
                           }
-                          if (label.isNotEmpty() && (node.isClickable || node.isEditable || label.length in 2..90)) {
+                          if (rawLabel.isNotEmpty() && (node.isClickable || node.isEditable || node.isScrollable || rawLabel.length in 2..90)) {
                               val rect = findBestClickRect(node, dm)
-                              if (rect.width() > 6 && rect.height() > 6 && rect.width() <= dm.widthPixels && rect.height() <= dm.heightPixels) {
+                              val onScreen = rect.right > 4 && rect.bottom > 4 && rect.left < dm.widthPixels - 4 && rect.top < dm.heightPixels - 4
+                              if (onScreen && rect.width() >= 8 && rect.height() >= 8 && rect.width() <= dm.widthPixels && rect.height() <= dm.heightPixels) {
                                   val cx = (rect.exactCenterX() / dm.widthPixels).coerceIn(0f, 1f)
                                   val cy = (rect.exactCenterY() / dm.heightPixels).coerceIn(0f, 1f)
                                   val x1 = (rect.left.toFloat() / dm.widthPixels).coerceIn(0f, 1f)
                                   val y1 = (rect.top.toFloat() / dm.heightPixels).coerceIn(0f, 1f)
                                   val x2 = (rect.right.toFloat() / dm.widthPixels).coerceIn(0f, 1f)
                                   val y2 = (rect.bottom.toFloat() / dm.heightPixels).coerceIn(0f, 1f)
+                                  val keyLow = rawLabel.lowercase()
+                                  val seenIdx = (labelCounts[keyLow] ?: 0) + 1
+                                  labelCounts[keyLow] = seenIdx
+                                  val label = if (seenIdx > 1) "$rawLabel #$seenIdx" else rawLabel
                                   count++
                                   nodeCenterMap[count] = cx to cy
+                                  nodeBadgeMap[count] = android.graphics.RectF(x1, y1, x2, y2)
+                                  nodeLabelMap[count] = label.take(30)
                                   val flags = mutableListOf<String>()
                                   if (node.isClickable) flags.add("click")
+                                  if (!node.isEnabled) flags.add("disabled")
                                   if (node.isEditable) flags.add("input")
+                                  if (node.isFocused) flags.add("focused")
+                                  if (node.isPassword) flags.add("password")
+                                  if (node.isCheckable) flags.add(if (node.isChecked) "checked" else "unchecked")
                                   if (node.isSelected) flags.add("selected")
+                                  if (node.isScrollable) flags.add("scroll")
+                                  if (node.isMultiLine) flags.add("multiline")
+                                  if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P && node.isHeading) flags.add("heading")
+                                  val rInfo = node.rangeInfo
+                                  if (rInfo != null && rInfo.max > rInfo.min) {
+                                      flags.add("val=${rInfo.current.toInt()}/${rInfo.max.toInt()}")
+                                  }
+                                  val clsLow = (node.className?.toString() ?: "").lowercase()
+                                  val role = when {
+                                      clsLow.contains("switch") -> "switch"
+                                      clsLow.contains("checkbox") -> "checkbox"
+                                      clsLow.contains("radiobutton") -> "radio"
+                                      clsLow.contains("edittext") -> "input"
+                                      clsLow.contains("button") -> "button"
+                                      clsLow.contains("imageview") -> "image"
+                                      clsLow.contains("seekbar") || clsLow.contains("progressbar") -> "slider"
+                                      else -> ""
+                                  }
+                                  if (role.isNotEmpty()) flags.add(role)
                                   val flagStr = if (flags.isNotEmpty()) " [" + flags.joinToString(",") + "]" else ""
                                   sb.append("[$count] \"").append(label.take(65)).append("\"").append(flagStr)
                                       .append(" center=(").append("%.2f".format(java.util.Locale.US, cx)).append(",").append("%.2f".format(java.util.Locale.US, cy))
@@ -729,7 +1099,97 @@ jobs:
                       for (i in 0 until node.childCount) walk(node.getChild(i))
                   }
                   walk(root)
-                  return sb.toString()
+                  val pkgLow = (root.packageName?.toString() ?: "").lowercase()
+                  val extraHints = mutableListOf<String>()
+                  if (pkgLow.contains("launcher") || pkgLow.contains("trebuchet") || pkgLow.contains("nexuslauncher")) {
+                      extraHints.add("ON HOME SCREEN")
+                  }
+                  if (pkgLow.contains("permissioncontroller") || pkgLow.contains("packageinstaller")) {
+                      extraHints.add("PERMISSION DIALOG")
+                  }
+                  val modeTag = if (count < 4) "CANVAS/GAME MODE — use amber OCR [101+] or zoom_tap!" else "NATIVE UI ($count elements)"
+                  val hintStr = if (extraHints.isNotEmpty()) " [" + extraHints.joinToString(" | ") + "]" else ""
+                  return "Screen Mode: $modeTag$hintStr\n" + sb.toString()
+              }
+
+              fun doubleTapAt(normX: Float, normY: Float) {
+                  val dm = realMetrics()
+                  val px = (normX.coerceIn(0.01f, 0.99f) * dm.widthPixels)
+                  val py = (normY.coerceIn(0.01f, 0.99f) * dm.heightPixels)
+                  showAnnotation(normX, normY, "2x Tap")
+                  val p1 = Path().apply { moveTo(px, py); lineTo(px + 1f, py + 1f) }
+                  val p2 = Path().apply { moveTo(px, py); lineTo(px + 1f, py + 1f) }
+                  val gesture = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p1, 0, 55L))
+                      .addStroke(GestureDescription.StrokeDescription(p2, 120L, 55L))
+                      .build()
+                  dispatchGesture(gesture, null, null)
+              }
+
+              fun swipeDirection(dir: String) {
+                  when (dir.lowercase().trim()) {
+                      "up" -> swipe(0.50f, 0.72f, 0.50f, 0.25f)
+                      "down" -> swipe(0.50f, 0.28f, 0.50f, 0.76f)
+                      "left" -> swipe(0.80f, 0.50f, 0.18f, 0.50f)
+                      "right" -> swipe(0.20f, 0.50f, 0.82f, 0.50f)
+                      else -> swipe(0.50f, 0.72f, 0.50f, 0.25f)
+                  }
+              }
+
+              fun scrollToText(query: String, maxScrolls: Int = 3): Boolean {
+                  val q = query.trim().lowercase()
+                  if (q.isEmpty()) return false
+                  for (attempt in 0..maxScrolls) {
+                      val root = getTargetAppRoot() ?: return false
+                      var found = false
+                      fun scan(n: AccessibilityNodeInfo?) {
+                          if (n == null || found) return
+                          val t = (n.text?.toString() ?: "").lowercase()
+                          val d = (n.contentDescription?.toString() ?: "").lowercase()
+                          if (n.isVisibleToUser && (t.contains(q) || d.contains(q))) { found = true; return }
+                          for (i in 0 until n.childCount) scan(n.getChild(i))
+                      }
+                      scan(root)
+                      if (found) return true
+                      if (attempt < maxScrolls) {
+                          swipeDirection("up")
+                          try { Thread.sleep(480L) } catch (_: Exception) {}
+                      }
+                  }
+                  return false
+              }
+
+              fun scrollToTop(maxScrolls: Int = 3) {
+                  for (i in 0 until maxScrolls) {
+                      swipeDirection("down")
+                      try { Thread.sleep(420L) } catch (_: Exception) {}
+                  }
+              }
+
+              fun clearAndTypeText(text: String) {
+                  val root = getTargetAppRoot() ?: return
+                  val target = findEditableNode(root) ?: return
+                  val clearArgs = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "") }
+                  target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, clearArgs)
+                  try { Thread.sleep(60L) } catch (_: Exception) {}
+                  val setArgs = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
+                  target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
+              }
+
+              fun getCurrentPackageName(): String {
+                  return getTargetAppRoot()?.packageName?.toString() ?: ""
+              }
+
+              fun longPressAt(normX: Float, normY: Float, durationMs: Long = 650L) {
+                  val dm = realMetrics()
+                  val px = (normX.coerceIn(0.01f, 0.99f) * dm.widthPixels)
+                  val py = (normY.coerceIn(0.01f, 0.99f) * dm.heightPixels)
+                  showAnnotation(normX, normY, "Hold")
+                  val path = Path().apply { moveTo(px, py); lineTo(px + 1f, py + 1f) }
+                  val gesture = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs.coerceIn(350L, 2000L)))
+                      .build()
+                  dispatchGesture(gesture, null, null)
               }
 
               fun pressHome() { performGlobalAction(GLOBAL_ACTION_HOME) }
@@ -780,6 +1240,7 @@ jobs:
               fun isActive(): Boolean = isRunning.get()
 
               fun start() {
+                  VeloDropScreenService.activeAiMode = true
                   if (isRunning.get()) return
                   val prefs = context.getSharedPreferences("velodrop_prefs", Context.MODE_PRIVATE)
                   val apiKey = prefs.getString("apiKey", "") ?: ""
@@ -1002,6 +1463,7 @@ jobs:
                           while (isRunning.get() && setupReady.get()) {
                               val read = recorder.read(buf, 0, buf.size)
                               if (read > 0) {
+                                  VeloDropScreenService.mixWithScreenAudio(buf, read)
                                   val chunk = if (read == buf.size) buf else buf.copyOf(read)
                                   val b64 = Base64.encodeToString(chunk, Base64.NO_WRAP)
                                   val msg = JSONObject().put("realtimeInput", JSONObject()
@@ -1036,6 +1498,7 @@ jobs:
               }
 
               fun stop() {
+                  VeloDropScreenService.activeAiMode = false
                   isRunning.set(false)
                   setupReady.set(false)
                   try { webSocket?.close(1000, "User stopped") } catch (_: Exception) {}
@@ -2023,10 +2486,21 @@ jobs:
                   return false
               }
 
+              private fun safeCoord(obj: JSONObject, key: String, fallback: Double = 0.5): Float {
+                  val raw = obj.opt(key)
+                  val v = when (raw) {
+                      is Number -> raw.toDouble()
+                      is String -> raw.trim().toDoubleOrNull() ?: fallback
+                      else -> fallback
+                  }
+                  return v.toFloat().coerceIn(0.01f, 0.99f)
+              }
+
               private fun extractActionJson(raw: String): JSONObject? {
                   val cleaned = raw
                       .replace(Regex("^```(?:json)?\\s*", RegexOption.IGNORE_CASE), "")
                       .replace(Regex("\\s*```$"), "")
+                      .replace(Regex(",\\s*([}\\]])"), "$1")
                       .trim()
                   try { return JSONObject(cleaned) } catch (_: Exception) {}
                   var depth = 0
@@ -2080,21 +2554,30 @@ jobs:
 
                       setStatus("Working...")
                       val history = mutableListOf<String>()
+                      val failedOnCurrentScreen = mutableListOf<String>()
+                      var consecutiveWaits = 0
                       val installedSample = getInstalledAppsList().take(40).joinToString(", ") { it.first }
                       var lastSignature = ""
                       var repeatCount = 0
 
+                      VeloDropScreenService.activeAiMode = true
+                      try {
                       while (runningTask.get()) {
+                          val stepStartMs = System.currentTimeMillis()
                           if (isExpanded) {
                               hidePanelForAction()
                               Thread.sleep(if (fastMode) 90L else 160L)
                           }
                           val isWebsiteAsk = Regex("\\b(website|web page|html|landing page|portfolio)\\b", RegexOption.IGNORE_CASE).containsMatchIn(goal)
                           val seqBeforeAction = VeloDropScreenService.frameSeq
-                          val (griddedFrame, ocrSummary) = if (!isWebsiteAsk) VeloDropScreenService.buildGriddedFrameAndOcr(fastMode) else ("" to "")
+                          val fpBeforeAction = VeloDropScreenService.frameFingerprint()
+                          val pkgBeforeAction = VeloDropAccessibilityService.instance?.getCurrentPackageName() ?: ""
+                          val rawNodes = if (!isWebsiteAsk) (VeloDropAccessibilityService.instance?.getScreenNodesSummary() ?: "") else ""
+                          val uiBadges = if (!isWebsiteAsk) (VeloDropAccessibilityService.instance?.getNodeBadges() ?: emptyList()) else emptyList()
+                          val (griddedFrame, ocrSummary) = if (!isWebsiteAsk) VeloDropScreenService.buildGriddedFrameAndOcr(fastMode, uiBadges) else ("" to "")
                           val frame = griddedFrame
-                          val rawNodes = VeloDropAccessibilityService.instance?.getScreenNodesSummary() ?: ""
-                          val nodesSummary = if (ocrSummary.isNotBlank()) "$rawNodes\nOn-device English OCR text (exact 0..1 coords):\n$ocrSummary" else rawNodes
+                          val avoidNote = if (failedOnCurrentScreen.isNotEmpty()) "\nDO NOT repeat failed targets on this screen: ${failedOnCurrentScreen.joinToString(", ")}" else ""
+                          val nodesSummary = (if (ocrSummary.isNotBlank()) "$rawNodes\nOn-device English OCR text (amber badges [101+], use tap_id!):\n$ocrSummary" else rawNodes) + avoidNote
                           var result = callAiApi(provider, apiKey, model, endpoint, goal, history, frame, nodesSummary, installedSample, customRules, isWebsiteAsk, false)
 
                           if (result.error != null && result.error.startsWith("HTTP 400") && frame.length > 100) {
@@ -2159,6 +2642,18 @@ jobs:
                           }
 
                           val action = obj.optString("action", "done").lowercase().trim()
+                          if (action == "wait") {
+                              consecutiveWaits++
+                              if (consecutiveWaits >= 3) {
+                                  val doneMsg = "Stopped — screen didn't finish loading after 3 waits."
+                                  ensurePanelOpen()
+                                  setStatus(doneMsg)
+                                  if (speakReply) speakOut(doneMsg)
+                                  break
+                              }
+                          } else {
+                              consecutiveWaits = 0
+                          }
                           val target = obj.optString("target", "")
                           val textArg = obj.optString("text", "")
                           val reason = obj.optString("reason", "").trim()
@@ -2201,7 +2696,17 @@ jobs:
                                       speakOut(outcome)
                                   }
                               }
-                              history.add("$action(${target.ifEmpty { textArg }.take(40)}) -> ${outcome.ifEmpty { reason }.take(50)}")
+                              val actDesc = when {
+                                  action == "tap_id" -> {
+                                      val bid = obj.optInt("id", -1)
+                                      val blbl = VeloDropAccessibilityService.instance?.getLabelForId(bid) ?: ""
+                                      val stepMs = System.currentTimeMillis() - stepStartMs
+                                      if (blbl.isNotEmpty()) "id=[$bid:"$blbl"] ${stepMs}ms" else "id=[$bid] ${stepMs}ms"
+                                  }
+                                  action == "tap" || action == "long_press" -> "(${"%.2f".format(java.util.Locale.US, obj.optDouble("x", 0.5))},${"%.2f".format(java.util.Locale.US, obj.optDouble("y", 0.5))})"
+                                  else -> target.ifEmpty { textArg }.take(35)
+                              }
+                              history.add("$action($actDesc) -> ${outcome.ifEmpty { reason }.take(40)}")
                           } catch (_: Exception) {
                               history.add("$action failed")
                           }
@@ -2209,10 +2714,45 @@ jobs:
                           if (action in setOf("build_website", "write_email")) break
                           // Give the app a moment to initiate the transition, then WAIT for a fresh post-action screenshot
                           // so the AI NEVER double-taps a stale pre-tap screen!
-                          sleepChunked(if (action in setOf("tap", "tap_id", "tap_text", "drag", "swipe", "press_enter")) (if (fastMode) 480L else 700L) else waitMs)
-                          if (action in setOf("tap", "tap_id", "tap_text", "drag", "swipe", "press_enter", "open_app", "search_google", "search_youtube", "open_url")) {
+                          sleepChunked(if (action in setOf("tap", "tap_id", "tap_text", "zoom_tap", "long_press", "double_tap", "swipe_dir", "scroll_to_text", "scroll_to_top", "replace_text", "drag", "swipe", "press_enter")) (if (fastMode) 480L else 700L) else waitMs)
+                          if (action in setOf("tap", "tap_id", "tap_text", "zoom_tap", "long_press", "double_tap", "swipe_dir", "scroll_to_text", "scroll_to_top", "replace_text", "drag", "swipe", "press_enter", "open_app", "search_google", "search_youtube", "open_url")) {
                               VeloDropScreenService.waitForFreshFrame(seqBeforeAction, if (fastMode) 900L else 1500L)
+                              val fpAfter = VeloDropScreenService.frameFingerprint()
+                              val nodesAfter = VeloDropAccessibilityService.instance?.getScreenNodesSummary() ?: ""
+                              val visualChanged = fpAfter != fpBeforeAction
+                              val uiStateChanged = nodesAfter.hashCode() != rawNodes.hashCode()
+                              val changed = visualChanged || uiStateChanged
+                              val failKey = when {
+                                  action == "tap_id" -> "id=[${obj.optInt("id", -1)}]"
+                                  action in setOf("tap", "zoom_tap", "long_press") -> {
+                                      val cxCell = (obj.optDouble("x", 0.5) / 0.04).toInt()
+                                      val cyCell = (obj.optDouble("y", 0.5) / 0.04).toInt()
+                                      "cell($cxCell,$cyCell)"
+                                  }
+                                  else -> "$action:$target"
+                              }
+                              if (changed) {
+                                  failedOnCurrentScreen.clear()
+                              } else {
+                                  if (!failedOnCurrentScreen.contains(failKey)) failedOnCurrentScreen.add(failKey)
+                                  if (failedOnCurrentScreen.size > 6) failedOnCurrentScreen.removeAt(0)
+                              }
+                              if (history.isNotEmpty()) {
+                                  val last = history.removeAt(history.lastIndex)
+                                  val pkgAfterAction = VeloDropAccessibilityService.instance?.getCurrentPackageName() ?: ""
+                                  val pkgNote = if (pkgAfterAction.isNotEmpty() && pkgBeforeAction.isNotEmpty() && pkgAfterAction != pkgBeforeAction) " | APP SWITCHED: $pkgBeforeAction->$pkgAfterAction" else ""
+                                  val tag = when {
+                                      visualChanged && uiStateChanged -> "SCREEN + UI STATE CHANGED"
+                                      visualChanged -> "SCREEN CHANGED"
+                                      uiStateChanged -> "UI STATE CHANGED"
+                                      else -> "NO SCREEN CHANGE! AVOID $failKey"
+                                  }
+                                  history.add("$last [$tag$pkgNote]")
+                              }
                           }
+                      }
+                      } finally {
+                          VeloDropScreenService.activeAiMode = false
                       }
                       runningTask.set(false)
                       if (wakeMode) scheduleWakeRestart(1200L)
@@ -2302,6 +2842,72 @@ jobs:
                       "open_app" -> {
                           val ok = openKnownApp(target.ifEmpty { goal })
                           return if (ok) "Opened $target." else "App '$target' not installed."
+                      }
+                      "zoom_tap" -> {
+                          val cx = safeCoord(obj, "x", 0.5)
+                          val cy = safeCoord(obj, "y", 0.5)
+                          val zoomPair = VeloDropScreenService.buildZoomCrop(cx, cy, 0.36f)
+                          val prefsZ = getSharedPreferences("velodrop_prefs", Context.MODE_PRIVATE)
+                          val provZ = prefsZ.getString("provider", "gemini") ?: "gemini"
+                          val keyZ = prefsZ.getString("apiKey", "") ?: ""
+                          val modZ = prefsZ.getString("model", "gemini-4-hydrogen") ?: "gemini-4-hydrogen"
+                          val endZ = prefsZ.getString("endpoint", "") ?: ""
+                          if (zoomPair != null && keyZ.isNotBlank()) {
+                              val (cropB64, cropRect) = zoomPair
+                              val zRes = callAiApi(
+                                  provZ, keyZ, modZ, endZ,
+                                  "ZOOM REFINEMENT: You are looking at a zoomed-in crop around the target for: '$goal'. The red crosshair marks your first guess — nudge it onto the exact center of the target if it is slightly off. Return ONLY {"action":"tap","x":<0..1 inside this crop>,"y":<0..1 inside this crop>}.",
+                                  emptyList(), cropB64, "", "", "", false, true
+                              )
+                              val zObj = if (zRes.error == null) extractActionJson(zRes.text) else null
+                              if (zObj != null) {
+                                  val lx = zObj.optDouble("x", 0.5).toFloat().coerceIn(0f, 1f)
+                                  val ly = zObj.optDouble("y", 0.5).toFloat().coerceIn(0f, 1f)
+                                  val finalX = (cropRect.left + lx * cropRect.width()).coerceIn(0.01f, 0.99f)
+                                  val finalY = (cropRect.top + ly * cropRect.height()).coerceIn(0.01f, 0.99f)
+                                  svc?.tapAt(finalX, finalY)
+                                  "Zoom-tapped (${"%.2f".format(java.util.Locale.US, finalX)}, ${"%.2f".format(java.util.Locale.US, finalY)})"
+                              } else {
+                                  svc?.tapAt(cx, cy)
+                                  "Tapped fallback (${"%.2f".format(java.util.Locale.US, cx)}, ${"%.2f".format(java.util.Locale.US, cy)})"
+                              }
+                          } else {
+                              svc?.tapAt(cx, cy)
+                              "Tapped (${"%.2f".format(java.util.Locale.US, cx)}, ${"%.2f".format(java.util.Locale.US, cy)})"
+                          }
+                      }
+                      "long_press" -> {
+                          val lx = safeCoord(obj, "x", 0.5)
+                          val ly = safeCoord(obj, "y", 0.5)
+                          val dur = obj.optLong("durationMs", 700L)
+                          svc?.longPressAt(lx, ly, dur)
+                          "Long-pressed (${"%.2f".format(java.util.Locale.US, lx)}, ${"%.2f".format(java.util.Locale.US, ly)})"
+                      }
+                      "double_tap" -> {
+                          val dx = safeCoord(obj, "x", 0.5)
+                          val dy = safeCoord(obj, "y", 0.5)
+                          svc?.doubleTapAt(dx, dy)
+                          "Double-tapped (${"%.2f".format(java.util.Locale.US, dx)}, ${"%.2f".format(java.util.Locale.US, dy)})"
+                      }
+                      "swipe_dir" -> {
+                          val d = target.ifEmpty { obj.optString("direction", "up") }
+                          svc?.swipeDirection(d)
+                          "Swiped $d"
+                      }
+                      "scroll_to_text" -> {
+                          val q = target.ifEmpty { textArg }
+                          if (svc?.scrollToText(q, 3) == true) "Found '$q'" else "Did not find '$q' after scrolling"
+                      }
+                      "scroll_to_top" -> {
+                          svc?.scrollToTop(3)
+                          "Scrolled to top"
+                      }
+                      "replace_text" -> {
+                          val t = textArg.ifEmpty { target }
+                          if (t.isNotEmpty()) {
+                              svc?.clearAndTypeText(t)
+                              "Replaced text with '$t'"
+                          } else "No replacement text provided"
                       }
                       "tap_id" -> {
                           val id = obj.optInt("id", -1)
@@ -2446,17 +3052,18 @@ jobs:
                           You SEE the live screen (with a faint labeled .1 to .9 coordinate grid drawn ONLY for you), the Android UI element tree, AND English OCR text with exact normalized coordinates (0.0 to 1.0). Read the grid lines & OCR coords carefully before tapping!
                           Installed apps on this device: $installedApps.
                           CAPABILITIES:
-                          - Control Android: tap_id (BEST — exact [ID] from UI tree!), tap_text, tap (x,y 0..1 ONLY for games/icons missing from UI tree), drag (x,y -> x2,y2), swipe, scroll_down, scroll_up, type, press_enter, wait, search_google, search_youtube, open_url, open_app, go_home, go_back, close_app, open_recents.
+                          - Control Android: tap_id (BEST — exact [ID] badge!), zoom_tap (x,y — crops & zooms in 3x for tiny game icons/chess pieces!), tap_text, tap (x,y 0..1), long_press (x,y,durationMs), double_tap (x,y), swipe_dir (up/down/left/right), scroll_to_text (target), scroll_to_top, replace_text (text), drag (x,y -> x2,y2), swipe, scroll_down, scroll_up, type, press_enter, wait, search_google, search_youtube, open_url, open_app, go_home, go_back, close_app, open_recents.
                           - Streaming/gaming: if the user says "I wanna stream X" or "I wanna play X", open the game AND streaming app (e.g. Twitch, Prism Live, Streamlabs, Mobizen, YouTube) using an "actions" array so both launch cleanly, then guide/tap to select the game window!
                           - Build websites: action "build_website" with full HTML/CSS/JS in "html" and "filename".
                           - Write emails: action "write_email" with "target", "subject", and "text".
                           - Live web search: use action "web_lookup" with "target":"<search query>" whenever you need facts, answers, solutions, or current info before answering or clicking!
                           - NEVER tap "Continue" blindly before actually completing the task or puzzle on screen! If a tap didn't change the screen, pick a DIFFERENT element/coordinate or stop and explain honestly.
-                          - Catch mistakes / answer questions: action "done" with a short, crisp spoken reply in "reason".
+                          - POPUPS & DISABLED BUTTONS: Dismiss cookie/permission/promo popups cleanly first; NEVER tap elements marked [disabled]; use scroll_to_text when a target isn't visible yet.
+                          - VERIFY BEFORE "done": Before returning "done", check the current screenshot against the user's goal to confirm the task actually succeeded (e.g., typed text is visible, target screen opened, answer read directly from screen).
                           RULES:
-                          - ACCURACY PRIORITY: (1) If the button appears in the UI element list with an [ID], ALWAYS use {"action":"tap_id","id":<ID>} for 100% pixel-perfect center tapping! (2) Otherwise use tap_text. (3) ONLY use tap (x,y) for canvas/game objects (like Roblox/chess) after cross-checking the faint .1-.9 grid lines AND English OCR coords.
+                          - SET-OF-MARK ACCURACY PRIORITY: The screenshot has numbered badge tags printed DIRECTLY on buttons — cyan boxes [1..85] for native Android UI buttons, amber tags [101+] for OCR text inside games/canvas. (1) ALWAYS read the badge number directly on the button you want and output {"action":"tap_id","id":<ID>} for 100% pixel-perfect center tapping! (2) Otherwise use tap_text. (3) ONLY use tap (x,y) for canvas/game objects (like Roblox/chess) after cross-checking the faint .1-.9 grid lines AND English OCR coords.
                           - ANTI-DOUBLE-TAP RULE: Each screenshot is already freshly captured after waiting for the previous tap to settle. If a page looks mid-transition or loading, output {"action":"wait","waitMs":600} instead of tapping the same spot twice!
-                          - FIRST write a concise internal check in "plan": confirm exact [ID] or (x,y) center, and verify you are NOT tapping an unrelated button prematurely.
+                          - FIRST write a concise internal check in "plan": (a) state what is on screen right now, (b) check whether your last action said SCREEN CHANGED or NO SCREEN CHANGE!, and (c) confirm the exact [ID] badge (never repeat a NO SCREEN CHANGE tap!).
                           - Use "drag" (x,y -> x2,y2) when moving objects/sliders/pieces on screen.
                           - NEVER output raw code or tutorials. Always return ONE raw JSON object ({"plan":"brief check","action":"...",...} or fast batch {"plan":"...","actions":[{"action":"...","target":"...","waitMs":800}],"complete":false,"reason":"..."}).
                           - Keep reason short & natural (1 sentence).
@@ -2464,6 +3071,7 @@ jobs:
                           Screen: ${dm.widthPixels}x${dm.heightPixels}. Done: ${history.takeLast(8).joinToString(" | ")}.
                           $nodesSummary
                           $customRules
+                          ACTIVE GOAL (verify against current screen): $goal
                       """.trimIndent()
 
                       val maxTok = if (isWebsiteAsk) 4096 else 350
@@ -2485,7 +3093,7 @@ jobs:
                               val body = JSONObject()
                                   .put("model", model)
                                   .put("max_tokens", maxTok)
-                                  .put("temperature", 0.2)
+                                  .put("temperature", 0.0)
                                   .put("messages", JSONArray()
                                       .put(JSONObject().put("role", "system").put("content", sys))
                                       .put(JSONObject().put("role", "user").put("content", content)))
@@ -2524,7 +3132,7 @@ jobs:
                                   .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
                                   .put("generationConfig", JSONObject().apply {
                                       put("responseMimeType", "application/json")
-                                      put("temperature", 0.2)
+                                      put("temperature", 0.0)
                                       put("maxOutputTokens", maxTok)
                                   })
                               Triple("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey", body.toString(), emptyMap())
