@@ -2701,7 +2701,7 @@ jobs:
                                       val bid = obj.optInt("id", -1)
                                       val blbl = VeloDropAccessibilityService.instance?.getLabelForId(bid) ?: ""
                                       val stepMs = System.currentTimeMillis() - stepStartMs
-                                      if (blbl.isNotEmpty()) "id=[$bid:"$blbl"] ${stepMs}ms" else "id=[$bid] ${stepMs}ms"
+                                      if (blbl.isNotEmpty()) "id=[$bid:'$blbl'] ${stepMs}ms" else "id=[$bid] ${stepMs}ms"
                                   }
                                   action == "tap" || action == "long_press" -> "(${"%.2f".format(java.util.Locale.US, obj.optDouble("x", 0.5))},${"%.2f".format(java.util.Locale.US, obj.optDouble("y", 0.5))})"
                                   else -> target.ifEmpty { textArg }.take(35)
@@ -2856,7 +2856,7 @@ jobs:
                               val (cropB64, cropRect) = zoomPair
                               val zRes = callAiApi(
                                   provZ, keyZ, modZ, endZ,
-                                  "ZOOM REFINEMENT: You are looking at a zoomed-in crop around the target for: '$goal'. The red crosshair marks your first guess — nudge it onto the exact center of the target if it is slightly off. Return ONLY {"action":"tap","x":<0..1 inside this crop>,"y":<0..1 inside this crop>}.",
+                                  "ZOOM REFINEMENT: You are looking at a zoomed-in crop around the target for: '$goal'. The red crosshair marks your first guess — nudge it onto the exact center of the target if it is slightly off. Return ONLY {\"action\":\"tap\",\"x\":<0..1 inside this crop>,\"y\":<0..1 inside this crop>}.",
                                   emptyList(), cropB64, "", "", "", false, true
                               )
                               val zObj = if (zRes.error == null) extractActionJson(zRes.text) else null
